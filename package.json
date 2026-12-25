@@ -1,0 +1,47 @@
+{
+  "name": "pi-self-compact",
+  "version": "0.1.0",
+  "description": "200K threshold OpenAI Remote V2 encrypted compaction and universal warm-prefix summarization extension for Pi 1.10.0, with optional SelfCompact closed-unit probing",
+  "type": "module",
+  "license": "MIT",
+  "keywords": [
+    "pi-package",
+    "compaction",
+    "openai-responses"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Yikai-Liao/pi-self-compact.git"
+  },
+  "pi": {
+    "extensions": [
+      "./src/index.ts"
+    ]
+  },
+  "files": [
+    "src/",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-agent-core": "*",
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-agent-core": "1.10.0",
+    "@earendil-works/pi-ai": "1.10.0",
+    "@earendil-works/pi-coding-agent": "1.10.0",
+    "@types/node": "^22.0.0",
+    "tsx": "^4.21.0",
+    "typescript": "^5.8.0",
+    "vitest": "^4.1.0"
+  }
+}
