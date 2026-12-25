@@ -1,26 +1,32 @@
 /**
- * Universal session compaction extension for Pi 1.10.0.
+ * Deterministic threshold session compaction extension for Pi 1.10.0.
  *
- * Combines two complementary compaction triggers with same-vendor backend routing:
- * 1. Deterministic 200K-token ceiling auto-compaction so large-window models compact
- *    before context rot sets in.
- * 2. SelfCompact autonomous first-principles rubric probing (Li et al., arXiv:2606.23525),
- *    which runs a tool-free warm-prefix self-check after qualifying tool rounds and
- *    compacts early only when C1 (closed unit), C2 (summarizable), C3 (progress), and
- *    not-N1 (not stuck) all hold with verbatim evidence.
- * 3. Same-vendor backend execution:
- *    - OpenAI Responses (openai-responses / openai-codex-responses): native Remote V2
- *      encrypted compaction via compaction_trigger -> type:"compaction" encrypted blob.
- *    - Non-OpenAI providers (google-ai-ultra / Antigravity, DeepSeek, Anthropic, etc.)
- *      and proxies without compaction_trigger: warm-prefix natural-language self-summary
- *      with zero hard truncation on tool outputs or summaries.
+ * 1. Configurable threshold & kept-suffix budgets via options, environment variables,
+ *    settings.json ("pi-self-compact" and "compaction"), and per-model overrides
+ *    (defaults: 200,000 threshold tokens and 20,000 kept recent tokens).
+ * 2. OpenAI Responses (openai-responses / openai-codex-responses): full-window Remote V2
+ *    encrypted compaction (0..T -> type:"compaction") paired with the verbatim recent
+ *    suffix dynamically bracketed in <suffix_in_previous_context>...</suffix_in_previous_context>
+ *    at request projection time (zero session-tree custom_message or context_edit pollution).
+ *    Manual /compact <customInstructions>, non-OpenAI providers, and proxies without
+ *    compaction_trigger use warm-prefix checkpoint summarization on the evicted prefix [0..cut).
+ * 3. Closed-set 4-label skill state ledger: queries Pi's live skill registry (pi.getCommands()),
+ *    mechanically detects touched skills unified with prior compaction skill state, runs a
+ *    warm-cache 4-label classification (ACTIVE | ON_DEMAND | COMPLETED | IRRELEVANT) when
+ *    non-empty, and preserves ON_DEMAND / tracked skills across multi-round compactions
+ *    without snapshotting SKILL.md bodies or conflicting with Pi's /reload mechanism.
  */
+import { realpathSync } from "node:fs";
+import { homedir } from "node:os";
+import { basename, dirname } from "node:path";
+import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import {
   contentText,
   type Api,
   type AssistantMessage,
   type Message,
   type Model,
+  type Usage,
 } from "@earendil-works/pi-ai";
 import {
   buildSessionProjection,
@@ -28,69 +34,87 @@ import {
   DEFAULT_COMPACTION_SETTINGS,
   estimateTokens,
   findCutPoint,
-  type CompactionSettings,
   type ExtensionAPI,
   type ExtensionContext,
+  type ProjectedSessionEntry,
   type SessionEntry,
+  type SlashCommandInfo,
 } from "@earendil-works/pi-coding-agent";
 
-export type RubricField = "C1" | "C2" | "C3" | "N1";
+export const DEFAULT_THRESHOLD_TOKENS = 200_000;
+export const SUFFIX_OPEN_TAG = "<suffix_in_previous_context>";
+export const SUFFIX_CLOSE_TAG = "</suffix_in_previous_context>";
 
-export interface RubricVerdict {
-  fire: boolean;
-  answers: Record<RubricField, "Y" | "N" | null>;
-  reason: string;
+export type SkillStatus = "ACTIVE" | "ON_DEMAND" | "COMPLETED" | "IRRELEVANT";
+
+export interface SkillLedgerItem {
+  name: string;
+  status: SkillStatus;
+  note: string;
+}
+
+export interface ModelIdentity {
+  provider?: string;
+  api?: string;
+  id: string;
 }
 
 export interface RemoteV2Details {
   kind: "openai-remote-v2";
   marker: string;
+  provider: string;
+  api: string;
   model: string;
   id?: string;
   encryptedContent: string;
   trigger: string;
+  hasTaggedSuffix: boolean;
+  skillLedger?: string;
+  skills?: SkillLedgerItem[];
 }
+
+export interface WarmPrefixSummaryDetails {
+  kind: "warm-prefix-summary";
+  provider: string;
+  api: string;
+  model: string;
+  trigger: string;
+  skills?: SkillLedgerItem[];
+}
+
+export type SelfCompactDetails = RemoteV2Details | WarmPrefixSummaryDetails;
 
 export interface SelfCompactOptions {
   thresholdTokens?: number;
-  minProbeTokens?: number;
-  minEvictableTokens?: number;
-  minRound?: number;
-  probePeriod?: number;
-  selfCheckEnabled?: boolean;
+  keepRecentTokens?: number;
 }
 
 export interface CompactionPlan {
   firstKeptEntryId: string | null;
+  hasKeptSuffix: boolean;
   tokensBefore: number;
-  evictedTokens: number;
-  prefixMessages: Message[];
+  fullMessages: Message[];
+  evictedPrefixMessages: Message[];
+  windowEntries: ProjectedSessionEntry[];
   previousV2?: RemoteV2Details;
+  previousSkills: SkillLedgerItem[];
 }
 
 interface CompactionOutcome {
   summary: string;
   firstKeptEntryId: string | null;
   tokensBefore: number;
-  usage?: AssistantMessage["usage"];
-  details: unknown;
+  usage?: Usage;
+  details: SelfCompactDetails;
 }
 
-const RUBRIC_FIELDS: readonly RubricField[] = ["C1", "C2", "C3", "N1"];
-const WORD_SEPARATORS = " \t\r\n:.-—()[]\"'*,;|/";
+interface SkillNeedle {
+  text: string;
+  requireLeadingPathBoundary: boolean;
+  requireTrailingPathBoundary: boolean;
+}
 
-const SELFCHECK_PROMPT = `You are deciding whether to compact earlier conversation history into a checkpoint while keeping recent turns verbatim.
-Compaction is irreversible for evicted turns and is safe ONLY when ALL FOUR conditions hold:
-(C1) CLOSED-UNIT: Latest step finished a coherent action or sub-analysis with its result visible, not mid-thought.
-(C2) SUMMARIZABLE: Earlier state reduces to concrete verified facts and active constraints without losing dispersed hypotheses still needed verbatim.
-(C3) PROGRESS: Meaningful new verified facts, state changes, or sub-goal progress occurred since start or last compaction.
-(N1) STUCK: At least 3 of the last 4 tool rounds repeated the same failure or yielded no new progress (<4 rounds => N).
-Every Y requires verbatim quoted evidence from the trajectory above; answers without evidence default to N.
-Output exactly 4 lines with no preamble or trailing text:
-C1: Y/N -- <quoted evidence>
-C2: Y/N -- <verified facts with quotes if Y, or dispersed detail that would be lost if N>
-C3: Y/N -- <new fact or state change>
-N1: Y/N -- <evidence>`;
+const VALID_SKILL_STATUSES = new Set<SkillStatus>(["ACTIVE", "ON_DEMAND", "COMPLETED", "IRRELEVANT"]);
 
 const SUMMARIZE_PROMPT = `Evaluate the conversation history above and write a faithful checkpoint summary that REPLACES it before the kept recent turns.
 1. Preserve only explicitly verified facts, exact identifiers, file paths, parameter values, command outcomes, and active constraints.
@@ -98,9 +122,59 @@ const SUMMARIZE_PROMPT = `Evaluate the conversation history above and write a fa
 3. Never fabricate, guess, or infer unstated facts; omit uncertain details.
 4. Output the checkpoint text directly without surrounding XML wrapper tags.`;
 
-function readEnvInt(name: string): number | undefined {
-  const parsed = Number.parseInt(process.env[name] ?? "", 10);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
+const SKILL_TRIAGE_HEADER = `Classify ONLY the listed skills based on the conversation above.
+Assign each listed skill to one of these four statuses:
+- ACTIVE: governs active work and remains needed next turn (state current purpose or sub-goal)
+- ON_DEMAND: not needed right now, but needed at a specific later phase (state the exact future phase or trigger to read it)
+- COMPLETED: already used and finished for this task (state brief outcome)
+- IRRELEVANT: inspected earlier and unrelated to this task; skip re-reading (state brief reason)
+Output strictly one line per listed skill with no preamble or extra text:
+<skill-name>: <ACTIVE|ON_DEMAND|COMPLETED|IRRELEVANT> -- <concise note>`;
+
+function parseIntBound(val: unknown, min: number): number | undefined {
+  if (typeof val === "number") {
+    return Number.isSafeInteger(val) && val >= min ? val : undefined;
+  }
+  if (typeof val === "string") {
+    const trimmed = val.trim();
+    if (!/^\d+$/.test(trimmed)) return undefined;
+    const parsed = Number(trimmed);
+    return Number.isSafeInteger(parsed) && parsed >= min ? parsed : undefined;
+  }
+  return undefined;
+}
+
+export function resolveCompactionBudgets(
+  options: SelfCompactOptions,
+  rawSettings: unknown,
+  model?: Pick<Model<Api>, "provider" | "id">,
+): { thresholdTokens: number; keepRecentTokens: number } {
+  const root = (rawSettings && typeof rawSettings === "object" ? rawSettings : {}) as Record<string, any>;
+  const ext = root["pi-self-compact"];
+  const comp = root.compaction;
+  const key = model ? `${model.provider}/${model.id}` : undefined;
+  const extOverride = key ? ext?.modelOverrides?.[key] : undefined;
+  const compOverride = key ? comp?.modelOverrides?.[key] : undefined;
+
+  const thresholdTokens =
+    parseIntBound(options.thresholdTokens, 1) ??
+    parseIntBound(process.env.PI_COMPACT_THRESHOLD_TOKENS, 1) ??
+    parseIntBound(extOverride?.thresholdTokens, 1) ??
+    parseIntBound(ext?.thresholdTokens, 1) ??
+    parseIntBound(compOverride?.thresholdTokens, 1) ??
+    parseIntBound(comp?.thresholdTokens, 1) ??
+    DEFAULT_THRESHOLD_TOKENS;
+
+  const keepRecentTokens =
+    parseIntBound(options.keepRecentTokens, 0) ??
+    parseIntBound(process.env.PI_COMPACT_KEEP_RECENT_TOKENS, 0) ??
+    parseIntBound(extOverride?.keepRecentTokens, 0) ??
+    parseIntBound(ext?.keepRecentTokens, 0) ??
+    parseIntBound(compOverride?.keepRecentTokens, 0) ??
+    parseIntBound(comp?.keepRecentTokens, 0) ??
+    DEFAULT_COMPACTION_SETTINGS.keepRecentTokens;
+
+  return { thresholdTokens, keepRecentTokens };
 }
 
 export function stripThinkBlocks(input: string): string {
@@ -109,74 +183,83 @@ export function stripThinkBlocks(input: string): string {
     const lower = out.toLowerCase();
     const start = lower.indexOf("<think>");
     if (start < 0) return out;
-    const end = lower.indexOf("</think>", start + "<think>".length);
+    const end = lower.indexOf("</think>", start + 7);
     if (end < 0) return out.slice(0, start);
-    out = out.slice(0, start) + out.slice(end + "</think>".length);
+    out = out.slice(0, start) + out.slice(end + 8);
   }
 }
 
-function firstDecisionToken(rest: string): "Y" | "N" | null {
-  let token = "";
-  for (const ch of rest + " ") {
-    if (!WORD_SEPARATORS.includes(ch)) {
-      token += ch;
-      continue;
-    }
-    const upper = token.toUpperCase();
-    if (upper === "Y" || upper === "YES") return "Y";
-    if (upper === "N" || upper === "NO") return "N";
-    token = "";
-  }
-  return null;
+function isOpenAiResponsesApi(api: string | undefined): boolean {
+  return api === "openai-responses" || api === "openai-codex-responses";
 }
 
-export function parseSelfCheckVerdict(raw: string): RubricVerdict {
-  const cleaned = stripThinkBlocks(raw);
-  const answers: Record<RubricField, "Y" | "N" | null> = {
-    C1: null,
-    C2: null,
-    C3: null,
-    N1: null,
-  };
-  for (const rawLine of cleaned.split("\n")) {
-    let line = rawLine.trim();
-    while (line.startsWith("-") || line.startsWith("*")) {
-      line = line.slice(1).trim();
-    }
-    const upper = line.toUpperCase();
-    for (const field of RUBRIC_FIELDS) {
-      if (!upper.startsWith(field)) continue;
-      const tail = line.slice(field.length).trimStart();
-      if (!tail.startsWith(":") && !tail.startsWith(".") && !tail.startsWith(")")) continue;
-      const decision = firstDecisionToken(tail.slice(1));
-      if (decision) answers[field] = decision;
-    }
+function matchesRemoteV2Model(details: Partial<RemoteV2Details>, target?: ModelIdentity | string): boolean {
+  if (!target) return false;
+  const norm: ModelIdentity = typeof target === "string" ? { id: target } : target;
+  if (details.model !== norm.id) return false;
+  if (norm.api !== undefined) {
+    if (!isOpenAiResponsesApi(norm.api) || details.api !== norm.api) return false;
+  } else if (details.api !== undefined && !isOpenAiResponsesApi(details.api)) {
+    return false;
   }
-  if (RUBRIC_FIELDS.some((field) => answers[field] === null)) {
-    return { fire: false, answers, reason: "incomplete" };
+  if (norm.provider !== undefined && details.provider !== norm.provider) {
+    return false;
   }
-  const fire =
-    answers.C1 === "Y" &&
-    answers.C2 === "Y" &&
-    answers.C3 === "Y" &&
-    answers.N1 === "N";
-  return { fire, answers, reason: fire ? "first_principles_pass" : "rubric_hold" };
+  return true;
 }
 
-function findLatestRemoteV2(
-  branch: readonly SessionEntry[],
-  modelId?: string,
-): RemoteV2Details | undefined {
+function extractStoredSkills(entry: SessionEntry | undefined): SkillLedgerItem[] {
+  if (entry?.type !== "compaction") return [];
+  const raw = (entry as { details?: { skills?: unknown } }).details?.skills;
+  if (!Array.isArray(raw)) return [];
+  return raw.filter(
+    (x): x is SkillLedgerItem =>
+      Boolean(x) &&
+      typeof x.name === "string" &&
+      VALID_SKILL_STATUSES.has(x.status) &&
+      typeof x.note === "string",
+  );
+}
+
+function findLatestCompactionIndex(branch: readonly SessionEntry[]): number {
   for (let i = branch.length - 1; i >= 0; i--) {
-    if (branch[i].type !== "compaction") continue;
-    const details = (branch[i] as { details?: Partial<RemoteV2Details> }).details;
-    if (details?.kind !== "openai-remote-v2" || !details.marker || !details.encryptedContent) {
-      return undefined;
-    }
-    if (modelId && details.model !== modelId) return undefined;
-    return details as RemoteV2Details;
+    if (branch[i].type === "compaction") return i;
   }
-  return undefined;
+  return -1;
+}
+
+export function findLatestRemoteV2(
+  branch: readonly SessionEntry[],
+  targetModel?: ModelIdentity | string,
+): RemoteV2Details | undefined {
+  const idx = findLatestCompactionIndex(branch);
+  if (idx < 0) return undefined;
+  const details = (branch[idx] as { details?: Partial<RemoteV2Details> }).details;
+  if (details?.kind !== "openai-remote-v2" || !details.marker || !details.encryptedContent) {
+    return undefined;
+  }
+  return matchesRemoteV2Model(details, targetModel) ? (details as RemoteV2Details) : undefined;
+}
+
+function makeTagUserMessage(tag: string): Message {
+  return {
+    role: "user",
+    content: [{ type: "text", text: tag }],
+    timestamp: 0,
+  };
+}
+
+function messageHasExactText(msg: unknown, expected: string): boolean {
+  if (!msg || typeof msg !== "object") return false;
+  const rec = msg as { role?: unknown; content?: unknown };
+  if (rec.role !== "user") return false;
+  if (typeof rec.content === "string") return rec.content === expected;
+  return (
+    Array.isArray(rec.content) &&
+    rec.content.length === 1 &&
+    typeof rec.content[0]?.text === "string" &&
+    rec.content[0].text === expected
+  );
 }
 
 function itemHasMarker(item: unknown, marker: string): boolean {
@@ -184,8 +267,45 @@ function itemHasMarker(item: unknown, marker: string): boolean {
   const rec = item as { role?: unknown; content?: unknown };
   if (rec.role !== "user") return false;
   if (typeof rec.content === "string") return rec.content.includes(marker);
-  if (!Array.isArray(rec.content)) return false;
-  return rec.content.some((part) => typeof part?.text === "string" && part.text.includes(marker));
+  return Array.isArray(rec.content) && rec.content.some((p) => typeof p?.text === "string" && p.text.includes(marker));
+}
+
+export function bracketContextSuffixMessages(
+  messages: readonly AgentMessage[],
+  branch: SessionEntry[],
+  targetModel?: ModelIdentity | string,
+): AgentMessage[] | undefined {
+  const compIdx = findLatestCompactionIndex(branch);
+  if (compIdx < 0) return undefined;
+  const v2 = findLatestRemoteV2(branch, targetModel);
+  if (!v2 || !v2.hasTaggedSuffix) return undefined;
+
+  const preIds = new Set<string>();
+  for (let i = 0; i < compIdx; i++) preIds.add(branch[i].id);
+  const projection = buildSessionProjection(branch);
+  let keptMessageCount = 0;
+  for (let i = 1; i < projection.entries.length; i++) {
+    const entry = projection.entries[i];
+    if (!preIds.has(entry.sourceEntry.id)) continue;
+    for (const msg of entry.messages) {
+      if (msg.role !== "system") keptMessageCount += 1;
+    }
+  }
+  if (keptMessageCount <= 0) return undefined;
+
+  const markerIdx = messages.findIndex(
+    (m) =>
+      m.role === "compactionSummary" &&
+      typeof (m as { summary?: unknown }).summary === "string" &&
+      (m as { summary: string }).summary.includes(v2.marker),
+  );
+  if (markerIdx < 0 || markerIdx + 1 + keptMessageCount > messages.length) return undefined;
+  if (messageHasExactText(messages[markerIdx + 1], SUFFIX_OPEN_TAG)) return undefined;
+
+  const next = [...messages];
+  next.splice(markerIdx + 1 + keptMessageCount, 0, makeTagUserMessage(SUFFIX_CLOSE_TAG));
+  next.splice(markerIdx + 1, 0, makeTagUserMessage(SUFFIX_OPEN_TAG));
+  return next;
 }
 
 export function injectRemoteV2Blob(
@@ -197,61 +317,232 @@ export function injectRemoteV2Blob(
   if (body.model !== v2.model || !Array.isArray(body.input)) return undefined;
   const idx = body.input.findIndex((item) => itemHasMarker(item, v2.marker));
   if (idx < 0) return undefined;
+
   const nextInput = [...body.input];
   let dropCount = 1;
-  while (
-    (nextInput[idx + dropCount] as { type?: string } | undefined)?.type === "configuration_update"
-  ) {
+  while ((nextInput[idx + dropCount] as { type?: string } | undefined)?.type === "configuration_update") {
     dropCount += 1;
   }
-  nextInput.splice(idx, dropCount, {
-    type: "compaction",
-    encrypted_content: v2.encryptedContent,
-  });
+  const alreadyHasOpenTag = messageHasExactText(nextInput[idx + dropCount], SUFFIX_OPEN_TAG);
+  const replacement: Record<string, unknown>[] = [{ type: "compaction", encrypted_content: v2.encryptedContent }];
+  if (v2.skillLedger) {
+    replacement.push({ role: "user", content: [{ type: "input_text", text: v2.skillLedger }] });
+  }
+  if (v2.hasTaggedSuffix && !alreadyHasOpenTag) {
+    replacement.push({ role: "user", content: [{ type: "input_text", text: SUFFIX_OPEN_TAG }] });
+  }
+  nextInput.splice(idx, dropCount, ...replacement);
   return { ...body, input: nextInput };
 }
 
-function isToolCallEntry(entry: SessionEntry): boolean {
-  if (entry.type !== "message" || entry.message.role !== "assistant") return false;
-  return (
-    Array.isArray(entry.message.content) &&
-    entry.message.content.some((block) => block.type === "toolCall")
+function isTrailingPathChar(ch: string | undefined): boolean {
+  return ch !== undefined && /[A-Za-z0-9._-]/.test(ch);
+}
+
+function hasValidLeadingPathBoundary(haystack: string, idx: number): boolean {
+  if (idx === 0) return true;
+  if (idx >= 7 && haystack.slice(idx - 7, idx) === "file://") return true;
+  return !/[A-Za-z0-9._~/-]/.test(haystack[idx - 1]!);
+}
+
+function stringMatchesNeedle(haystack: string, needle: SkillNeedle): boolean {
+  let pos = 0;
+  while (true) {
+    const idx = haystack.indexOf(needle.text, pos);
+    if (idx < 0) return false;
+    const leadingOk = !needle.requireLeadingPathBoundary || hasValidLeadingPathBoundary(haystack, idx);
+    const trailingOk = !needle.requireTrailingPathBoundary || !isTrailingPathChar(haystack[idx + needle.text.length]);
+    if (leadingOk && trailingOk) {
+      return true;
+    }
+    pos = idx + 1;
+  }
+}
+
+function buildSkillNeedles(commands: readonly SlashCommandInfo[]): Array<{ name: string; needles: SkillNeedle[] }> {
+  const home = homedir();
+  const addPath = (map: Map<string, SkillNeedle>, p: string | undefined, isDir: boolean) => {
+    if (!p || p.startsWith("<") || p.startsWith("builtin:")) return;
+    const full = isDir && !p.endsWith("/") ? p + "/" : p;
+    const requireTrailingPathBoundary = !isDir;
+    map.set(full, { text: full, requireLeadingPathBoundary: true, requireTrailingPathBoundary });
+    if (home && full.startsWith(home + "/")) {
+      const tilde = "~" + full.slice(home.length);
+      map.set(tilde, { text: tilde, requireLeadingPathBoundary: true, requireTrailingPathBoundary });
+    }
+  };
+
+  const out: Array<{ name: string; needles: SkillNeedle[] }> = [];
+  for (const cmd of commands) {
+    if (cmd.source !== "skill") continue;
+    const name = cmd.name.startsWith("skill:") ? cmd.name.slice(6) : cmd.name;
+    if (!name) continue;
+    const needles = new Map<string, SkillNeedle>([
+      [`<skill name="${name}"`, { text: `<skill name="${name}"`, requireLeadingPathBoundary: false, requireTrailingPathBoundary: false }],
+      [`.skill("${name}"`, { text: `.skill("${name}"`, requireLeadingPathBoundary: false, requireTrailingPathBoundary: false }],
+      [`.skill('${name}'`, { text: `.skill('${name}'`, requireLeadingPathBoundary: false, requireTrailingPathBoundary: false }],
+    ]);
+    const filePath = cmd.sourceInfo?.path;
+    addPath(needles, filePath, false);
+    const hasDedicatedSkillDir = Boolean(filePath && basename(filePath).toLowerCase() === "skill.md");
+    if (hasDedicatedSkillDir && filePath) {
+      addPath(needles, cmd.sourceInfo?.baseDir ?? dirname(filePath), true);
+    }
+    if (filePath) {
+      try {
+        const real = realpathSync(filePath);
+        addPath(needles, real, false);
+        if (basename(real).toLowerCase() === "skill.md") {
+          addPath(needles, dirname(real), true);
+        }
+      } catch {}
+    }
+    out.push({ name, needles: [...needles.values()] });
+  }
+  return out;
+}
+
+function collectMessageStrings(val: unknown, out: string[]): void {
+  if (typeof val === "string") {
+    if (val.length > 0) out.push(val);
+    return;
+  }
+  if (Array.isArray(val)) {
+    for (const item of val) collectMessageStrings(item, out);
+    return;
+  }
+  if (val && typeof val === "object") {
+    for (const [k, v] of Object.entries(val)) {
+      if (k === "thinkingSignature" || k === "textSignature" || k === "data" || k === "usage") continue;
+      collectMessageStrings(v, out);
+    }
+  }
+}
+
+export function collectCandidateSkills(
+  windowEntries: readonly ProjectedSessionEntry[],
+  previousSkills: readonly SkillLedgerItem[],
+  commands: readonly SlashCommandInfo[],
+): string[] {
+  const live = buildSkillNeedles(commands);
+  if (live.length === 0) return [];
+  const liveNames = new Set(live.map((s) => s.name));
+  const ordered: string[] = [];
+  const seen = new Set<string>();
+
+  for (const prev of previousSkills) {
+    if (liveNames.has(prev.name) && !seen.has(prev.name)) {
+      seen.add(prev.name);
+      ordered.push(prev.name);
+    }
+  }
+
+  const strings: string[] = [];
+  for (const entry of windowEntries) {
+    if (entry.sourceEntry.type === "compaction") continue;
+    for (const msg of entry.messages) {
+      if (msg.role === "system") continue;
+      collectMessageStrings((msg as { content?: unknown }).content, strings);
+      collectMessageStrings((msg as { nestedCalls?: unknown }).nestedCalls, strings);
+    }
+  }
+  if (strings.length === 0) return ordered;
+
+  for (const skill of live) {
+    if (!seen.has(skill.name) && strings.some((s) => skill.needles.some((n) => stringMatchesNeedle(s, n)))) {
+      seen.add(skill.name);
+      ordered.push(skill.name);
+    }
+  }
+  return ordered;
+}
+
+export function parseSkillTriage(
+  raw: string,
+  candidates: readonly string[],
+  previousSkills: readonly SkillLedgerItem[],
+): SkillLedgerItem[] {
+  const canonicalByLower = new Map(candidates.map((name) => [name.toLowerCase(), name]));
+  const prevByName = new Map(previousSkills.map((item) => [item.name, item]));
+  const parsed = new Map<string, SkillLedgerItem>();
+
+  for (const rawLine of stripThinkBlocks(raw).split("\n")) {
+    let line = rawLine.trim();
+    while (line.startsWith("-") || line.startsWith("*")) line = line.slice(1).trim();
+    const colonIdx = line.indexOf(":");
+    if (colonIdx <= 0) continue;
+    const rawName = line.slice(0, colonIdx).trim().replace(/^`|`$/g, "");
+    const canonicalName = canonicalByLower.get(rawName.toLowerCase());
+    if (!canonicalName) continue;
+
+    const rest = line.slice(colonIdx + 1).trim();
+    let statusToken = "";
+    let afterIdx = rest.length;
+    for (let i = 0; i < rest.length; i++) {
+      const ch = rest[i];
+      if (ch === " " || ch === "\t" || ch === ":" || ch === "—" || (ch === "-" && rest[i + 1] === "-")) {
+        afterIdx = i;
+        break;
+      }
+      statusToken += ch;
+    }
+    const normalized = statusToken.toUpperCase().replaceAll("-", "_") as SkillStatus;
+    if (!VALID_SKILL_STATUSES.has(normalized)) continue;
+
+    let note = rest.slice(afterIdx).trim();
+    while (note.startsWith("-") || note.startsWith("—") || note.startsWith(":")) note = note.slice(1).trim();
+    parsed.set(canonicalName, {
+      name: canonicalName,
+      status: normalized,
+      note: note || prevByName.get(canonicalName)?.note || normalized.toLowerCase(),
+    });
+  }
+
+  return candidates.map(
+    (name) => parsed.get(name) ?? prevByName.get(name) ?? { name, status: "ON_DEMAND", note: "touched before compaction" },
   );
 }
 
-export function countToolRoundsSinceGate(branch: readonly SessionEntry[]): {
-  roundsSinceCompaction: number;
-  roundsSinceProbe: number;
-  hasProbeSinceCompaction: boolean;
-} {
-  let roundsSinceCompaction = 0;
-  let roundsSinceProbe = 0;
-  let sawProbe = false;
-  for (let i = branch.length - 1; i >= 0; i--) {
-    const entry = branch[i];
-    if (entry.type === "compaction") break;
-    if (entry.type === "usage" && entry.kind === "selfcompact_probe") {
-      sawProbe = true;
-      continue;
-    }
-    if (isToolCallEntry(entry)) {
-      roundsSinceCompaction += 1;
-      if (!sawProbe) roundsSinceProbe += 1;
-    }
+export function formatSkillLedger(skills: readonly SkillLedgerItem[]): string {
+  if (skills.length === 0) return "";
+  return ["<skill_ledger>", ...skills.map((s) => `- ${s.name}: ${s.status} -- ${s.note}`), "</skill_ledger>"].join("\n");
+}
+
+function projectSliceWithPreviousSuffixTags(
+  slice: readonly ProjectedSessionEntry[],
+  includeTags: boolean,
+  prevPreIds: ReadonlySet<string>,
+): Message[] {
+  if (!includeTags || slice.length === 0) {
+    return convertToLlm(slice.flatMap((e) => e.messages));
   }
-  return { roundsSinceCompaction, roundsSinceProbe, hasProbeSinceCompaction: sawProbe };
+  const headMsgs = convertToLlm(slice[0].messages);
+  const keptMsgs = convertToLlm(
+    slice
+      .slice(1)
+      .filter((e) => prevPreIds.has(e.sourceEntry.id))
+      .flatMap((e) => e.messages),
+  );
+  const postMsgs = convertToLlm(
+    slice
+      .slice(1)
+      .filter((e) => !prevPreIds.has(e.sourceEntry.id))
+      .flatMap((e) => e.messages),
+  );
+  if (keptMsgs.length === 0) {
+    return [...headMsgs, ...postMsgs];
+  }
+  return [...headMsgs, makeTagUserMessage(SUFFIX_OPEN_TAG), ...keptMsgs, makeTagUserMessage(SUFFIX_CLOSE_TAG), ...postMsgs];
 }
 
 export function buildCompactionPlan(
   branchEntries: SessionEntry[],
-  settings?: Partial<CompactionSettings>,
-  forcedFirstKeptEntryId?: string,
+  keepRecentTokens: number,
   tokensBeforeOverride?: number,
-  allowSelfRetaining = false,
+  targetModel?: ModelIdentity | string,
 ): CompactionPlan | undefined {
-  if (branchEntries.length === 0 || branchEntries[branchEntries.length - 1].type === "compaction") {
-    return undefined;
-  }
+  if (branchEntries.length === 0) return undefined;
+
   const projection = buildSessionProjection(branchEntries);
   const entries = projection.entries;
   let prevIdx = -1;
@@ -261,56 +552,53 @@ export function buildCompactionPlan(
       break;
     }
   }
+
   const sliceStart = prevIdx >= 0 ? prevIdx : 0;
   const boundaryStart = prevIdx >= 0 ? prevIdx + 1 : 0;
-  const keepRecent = settings?.keepRecentTokens ?? DEFAULT_COMPACTION_SETTINGS.keepRecentTokens;
-  let keptIdx = forcedFirstKeptEntryId
-    ? entries.findIndex((entry) => entry.sourceEntry.id === forcedFirstKeptEntryId)
-    : findCutPoint(
-        entries.map((entry) => entry.sourceEntry),
-        boundaryStart,
-        entries.length,
-        keepRecent,
-      ).firstKeptEntryIndex;
+  const isVisible = (e: ProjectedSessionEntry) => e.messages.some((m) => m.role !== "system");
 
-  if (
-    keptIdx > boundaryStart &&
-    keptIdx < entries.length &&
-    !entries[keptIdx].messages.some((m) => m.role === "user" || m.role === "custom")
-  ) {
-    const nextUserIdx = entries.findIndex(
-      (entry, i) =>
-        i > keptIdx && entry.messages.some((m) => m.role === "user" || m.role === "custom"),
-    );
-    if (nextUserIdx > keptIdx) keptIdx = nextUserIdx;
-  }
-
-  const hasEvictedBefore = (endIdx: number): boolean =>
-    endIdx > boundaryStart &&
-    entries
-      .slice(boundaryStart, endIdx)
-      .some((entry) => entry.messages.some((message) => message.role !== "system"));
-
-  let firstKeptEntryId: string | null = entries[keptIdx]?.sourceEntry.id ?? null;
-  let prefixEndIdx = keptIdx;
-  if (!firstKeptEntryId || !hasEvictedBefore(keptIdx)) {
-    if (!allowSelfRetaining || !hasEvictedBefore(entries.length)) return undefined;
+  let firstKeptEntryId: string | null;
+  let keptIdx: number;
+  if (keepRecentTokens === 0) {
+    if (!entries.slice(boundaryStart, entries.length).some(isVisible)) return undefined;
     firstKeptEntryId = null;
-    prefixEndIdx = entries.length;
+    keptIdx = entries.length;
+  } else {
+    const cutSource = entries.map((e): SessionEntry =>
+      e.sourceEntry.type !== "compaction" && e.messages.length === 0
+        ? ({ ...e.sourceEntry, type: "context_edit", targetId: e.sourceEntry.id, replacement: null } as SessionEntry)
+        : e.sourceEntry,
+    );
+    keptIdx = findCutPoint(cutSource, boundaryStart, entries.length, keepRecentTokens).firstKeptEntryIndex;
+    if (keptIdx <= boundaryStart || keptIdx >= entries.length || !entries.slice(boundaryStart, keptIdx).some(isVisible)) {
+      return undefined;
+    }
+    firstKeptEntryId = entries[keptIdx]?.sourceEntry.id ?? null;
+    if (!firstKeptEntryId) return undefined;
   }
 
+  const hasKeptSuffix = firstKeptEntryId !== null && entries.slice(keptIdx, entries.length).some(isVisible);
   const tokensBefore =
-    tokensBeforeOverride ??
-    projection.messages.reduce((sum, message) => sum + estimateTokens(message), 0);
-  const previousV2 =
-    prevIdx >= 0 ? findLatestRemoteV2([entries[prevIdx].sourceEntry]) : undefined;
-  const evictedTokens = convertToLlm(
-    entries.slice(boundaryStart, prefixEndIdx).flatMap((entry) => entry.messages),
-  ).reduce((sum, message) => sum + estimateTokens(message), 0);
-  const prefixMessages = convertToLlm(
-    entries.slice(sliceStart, prefixEndIdx).flatMap((entry) => entry.messages),
-  );
-  return { firstKeptEntryId, tokensBefore, evictedTokens, prefixMessages, previousV2 };
+    tokensBeforeOverride ?? projection.messages.reduce((sum, m) => sum + estimateTokens(m), 0);
+  const prevSource = prevIdx >= 0 ? entries[prevIdx].sourceEntry : undefined;
+  const previousV2 = prevSource ? findLatestRemoteV2([prevSource], targetModel) : undefined;
+  const prevPreIds = new Set<string>();
+  if (prevSource) {
+    const bIdx = branchEntries.findIndex((e) => e.id === prevSource.id);
+    for (let i = 0; i < bIdx; i++) prevPreIds.add(branchEntries[i].id);
+  }
+  const includePrevTags = Boolean(previousV2?.hasTaggedSuffix);
+
+  return {
+    firstKeptEntryId,
+    hasKeptSuffix,
+    tokensBefore,
+    fullMessages: projectSliceWithPreviousSuffixTags(entries.slice(sliceStart, entries.length), includePrevTags, prevPreIds),
+    evictedPrefixMessages: projectSliceWithPreviousSuffixTags(entries.slice(sliceStart, keptIdx), includePrevTags, prevPreIds),
+    windowEntries: entries.slice(boundaryStart, entries.length),
+    previousV2,
+    previousSkills: extractStoredSkills(prevSource),
+  };
 }
 
 async function safeStream(
@@ -326,18 +614,50 @@ async function safeStream(
   }
 }
 
-async function tryOpenAiRemoteV2(
+async function triageSkills(
+  pi: ExtensionAPI,
   ctx: ExtensionContext,
   model: Model<Api>,
   plan: CompactionPlan,
   signal: AbortSignal | undefined,
+): Promise<SkillLedgerItem[]> {
+  const candidates = collectCandidateSkills(plan.windowEntries, plan.previousSkills, pi.getCommands());
+  if (candidates.length === 0) return [];
+
+  const prevByName = new Map(plan.previousSkills.map((s) => [s.name, s]));
+  const lines = candidates.map((name) => {
+    const prev = prevByName.get(name);
+    return prev ? `- ${name} (previous: ${prev.status} -- ${prev.note})` : `- ${name}`;
+  });
+  const promptMessage: Message = {
+    role: "user",
+    content: [{ type: "text", text: `${SKILL_TRIAGE_HEADER}\n\nSkills to classify:\n${lines.join("\n")}` }],
+    timestamp: Date.now(),
+  };
+  const res = await safeStream(ctx, model, [...plan.fullMessages, promptMessage], {
+    toolChoice: "none",
+    reasoning: "low",
+    sessionId: ctx.sessionManager.getSessionId(),
+    signal,
+    onPayload: (raw) => injectRemoteV2Blob(raw, plan.previousV2),
+  });
+  if (res?.usage) {
+    pi.appendUsage({ kind: "skill_triage", provider: model.provider, model: model.id, usage: res.usage });
+  }
+  return parseSkillTriage(res?.stopReason === "stop" ? contentText(res.content) : "", candidates, plan.previousSkills);
+}
+
+async function tryOpenAiRemoteV2(
+  ctx: ExtensionContext,
+  model: Model<Api>,
+  plan: CompactionPlan,
+  skills: SkillLedgerItem[],
+  signal: AbortSignal | undefined,
   trigger: string,
 ): Promise<CompactionOutcome | undefined> {
-  if (model.api !== "openai-responses" && model.api !== "openai-codex-responses") {
-    return undefined;
-  }
+  if (!isOpenAiResponsesApi(model.api)) return undefined;
   let captured: { id?: string; encrypted_content: string } | undefined;
-  const res = await safeStream(ctx, model, plan.prefixMessages, {
+  const res = await safeStream(ctx, model, plan.fullMessages, {
     reasoning: ctx.thinkingLevel && ctx.thinkingLevel !== "off" ? ctx.thinkingLevel : undefined,
     sessionId: ctx.sessionManager.getSessionId(),
     signal,
@@ -346,10 +666,7 @@ async function tryOpenAiRemoteV2(
       const base = (injectRemoteV2Blob(raw, plan.previousV2) ?? raw) as Record<string, unknown>;
       if (!Array.isArray(base.input)) return undefined;
       const nextInput = [...base.input];
-      while (
-        nextInput.length > 0 &&
-        (nextInput[nextInput.length - 1] as { type?: string })?.type === "configuration_update"
-      ) {
+      while (nextInput.length > 0 && (nextInput[nextInput.length - 1] as { type?: string })?.type === "configuration_update") {
         nextInput.pop();
       }
       nextInput.push({ type: "compaction_trigger" });
@@ -362,44 +679,41 @@ async function tryOpenAiRemoteV2(
         item?: { type?: string; id?: string; encrypted_content?: string };
         response?: { output?: Array<{ type?: string; id?: string; encrypted_content?: string }> };
       };
-      if (
-        ev?.type === "response.output_item.done" &&
-        ev.item?.type === "compaction" &&
-        ev.item.encrypted_content
-      ) {
+      if (ev?.type === "response.output_item.done" && ev.item?.type === "compaction" && ev.item.encrypted_content) {
         captured = { id: ev.item.id, encrypted_content: ev.item.encrypted_content };
       } else if (ev?.type === "response.completed" && !captured) {
-        const item = (ev.response?.output ?? []).find(
-          (out) => out?.type === "compaction" && out.encrypted_content,
-        );
-        if (item?.encrypted_content) {
-          captured = { id: item.id, encrypted_content: item.encrypted_content };
-        }
+        const item = (ev.response?.output ?? []).find((out) => out?.type === "compaction" && out.encrypted_content);
+        if (item?.encrypted_content) captured = { id: item.id, encrypted_content: item.encrypted_content };
       }
     },
   });
-  if (!res || res.stopReason !== "stop" || !captured?.encrypted_content) {
-    return undefined;
-  }
+  if (!res || res.stopReason !== "stop" || !captured?.encrypted_content) return undefined;
+
   const marker = "[OpenAI Remote V2 encrypted compaction " + (captured.id ?? String(Date.now())) + "]";
-  const details: RemoteV2Details = {
-    kind: "openai-remote-v2",
-    marker,
-    model: model.id,
-    id: captured.id,
-    encryptedContent: captured.encrypted_content,
-    trigger,
-  };
+  const skillLedger = formatSkillLedger(skills);
   return {
-    summary: marker,
+    summary: skillLedger ? `${marker}\n\n${skillLedger}` : marker,
     firstKeptEntryId: plan.firstKeptEntryId,
     tokensBefore: plan.tokensBefore,
     usage: res.usage,
-    details,
+    details: {
+      kind: "openai-remote-v2",
+      marker,
+      provider: model.provider,
+      api: model.api,
+      model: model.id,
+      id: captured.id,
+      encryptedContent: captured.encrypted_content,
+      trigger,
+      hasTaggedSuffix: plan.hasKeptSuffix,
+      ...(skillLedger ? { skillLedger } : {}),
+      ...(skills.length > 0 ? { skills } : {}),
+    },
   };
 }
 
 async function runCompaction(
+  pi: ExtensionAPI,
   ctx: ExtensionContext,
   plan: CompactionPlan,
   customInstructions: string | undefined,
@@ -408,114 +722,81 @@ async function runCompaction(
 ): Promise<CompactionOutcome | undefined> {
   const model = ctx.model;
   if (!model) return undefined;
-  const v2Result = await tryOpenAiRemoteV2(ctx, model, plan, signal, trigger);
-  if (v2Result || signal?.aborted) return v2Result;
 
-  const promptText = customInstructions
-    ? SUMMARIZE_PROMPT + "\n\nAdditional focus: " + customInstructions
-    : SUMMARIZE_PROMPT;
-  const promptMessage: Message = {
-    role: "user",
-    content: [{ type: "text", text: promptText }],
-    timestamp: Date.now(),
-  };
-  const res = await safeStream(ctx, model, [...plan.prefixMessages, promptMessage], {
-    toolChoice: "none",
-    reasoning: "low",
-    sessionId: ctx.sessionManager.getSessionId(),
-    signal,
-    onPayload: (raw) => injectRemoteV2Blob(raw, plan.previousV2),
-  });
-  if (!res || res.stopReason !== "stop") {
-    return undefined;
+  const skills = await triageSkills(pi, ctx, model, plan, signal);
+  if (signal?.aborted) return undefined;
+
+  const trimmedCustom = customInstructions?.trim();
+  if (!trimmedCustom) {
+    const v2Result = await tryOpenAiRemoteV2(ctx, model, plan, skills, signal, trigger);
+    if (v2Result || signal?.aborted) return v2Result;
   }
-  const summary = stripThinkBlocks(contentText(res.content)).trim();
-  if (!summary) return undefined;
+
+  const promptText = trimmedCustom
+    ? SUMMARIZE_PROMPT + "\n\nAdditional focus: " + trimmedCustom
+    : SUMMARIZE_PROMPT;
+  const res = await safeStream(
+    ctx,
+    model,
+    [...plan.evictedPrefixMessages, { role: "user", content: [{ type: "text", text: promptText }], timestamp: Date.now() }],
+    {
+      toolChoice: "none",
+      reasoning: "low",
+      sessionId: ctx.sessionManager.getSessionId(),
+      signal,
+      onPayload: (raw) => injectRemoteV2Blob(raw, plan.previousV2),
+    },
+  );
+  if (!res || res.stopReason !== "stop") return undefined;
+  const summaryText = stripThinkBlocks(contentText(res.content)).trim();
+  if (!summaryText) return undefined;
+  const skillLedger = formatSkillLedger(skills);
   return {
-    summary,
+    summary: skillLedger ? `${summaryText}\n\n${skillLedger}` : summaryText,
     firstKeptEntryId: plan.firstKeptEntryId,
     tokensBefore: plan.tokensBefore,
     usage: res.usage,
-    details: { kind: "warm-prefix-summary", model: model.id, trigger },
-  };
-}
-
-async function probeSelfCheck(
-  pi: ExtensionAPI,
-  ctx: ExtensionContext,
-  model: Model<Api>,
-  branch: readonly SessionEntry[],
-  llmMessages: readonly Message[],
-): Promise<boolean> {
-  const latestV2 = findLatestRemoteV2(branch, model.id);
-  const probeMessage: Message = {
-    role: "user",
-    content: [{ type: "text", text: SELFCHECK_PROMPT }],
-    timestamp: Date.now(),
-  };
-  const probe = await safeStream(ctx, model, [...llmMessages, probeMessage], {
-    toolChoice: "none",
-    reasoning: "low",
-    sessionId: ctx.sessionManager.getSessionId(),
-    signal: ctx.signal,
-    onPayload: (raw) => injectRemoteV2Blob(raw, latestV2),
-  });
-  if (probe?.usage) {
-    pi.appendUsage({
-      kind: "selfcompact_probe",
+    details: {
+      kind: "warm-prefix-summary",
       provider: model.provider,
+      api: model.api,
       model: model.id,
-      usage: probe.usage,
-    });
-  }
-  return probe?.stopReason === "stop" && parseSelfCheckVerdict(contentText(probe.content)).fire;
+      trigger,
+      ...(skills.length > 0 ? { skills } : {}),
+    },
+  };
 }
 
 export function createSelfCompactExtension(options: SelfCompactOptions = {}) {
-  const thresholdTokens =
-    options.thresholdTokens ?? readEnvInt("PI_COMPACT_THRESHOLD_TOKENS") ?? 200_000;
-  const minProbeTokens =
-    options.minProbeTokens ??
-    readEnvInt("PI_SELF_COMPACT_MIN_TOKENS") ??
-    Math.floor(thresholdTokens * 0.75);
-  const minEvictableTokens =
-    options.minEvictableTokens ??
-    readEnvInt("PI_SELF_COMPACT_MIN_EVICTABLE_TOKENS") ??
-    Math.floor(thresholdTokens * 0.3);
-  const minRound = options.minRound ?? 3;
-  const probePeriod = options.probePeriod ?? 2;
-  const selfCheckEnabled =
-    options.selfCheckEnabled ?? process.env.PI_SELF_COMPACT_PROBE === "1";
-
   return function piSelfCompact(pi: ExtensionAPI): void {
-    let lastFallbackProbeRound: number | undefined;
-    pi.on("session_start", () => {
-      lastFallbackProbeRound = undefined;
+    pi.on("context", (event, ctx) => {
+      const next = bracketContextSuffixMessages(event.messages, ctx.sessionManager.getBranch(), ctx.model);
+      return next ? { messages: next } : undefined;
     });
-    pi.on("session_compact", () => {
-      lastFallbackProbeRound = undefined;
-    });
+
     pi.on("before_provider_request", (event, ctx) => {
-      const latestV2 = findLatestRemoteV2(ctx.sessionManager.getBranch(), ctx.model?.id);
+      const latestV2 = findLatestRemoteV2(ctx.sessionManager.getBranch(), ctx.model);
       return injectRemoteV2Blob(event.payload, latestV2);
     });
 
     pi.on("session_before_compact", async (event, ctx) => {
-      const prep = event.preparation;
-      const plan = buildCompactionPlan(
+      const budgets = resolveCompactionBudgets(options, pi.getSettings(), ctx.model);
+      let plan = buildCompactionPlan(
         event.branchEntries,
-        prep.settings,
-        prep.firstKeptEntryId,
-        prep.tokensBefore,
-        false,
+        budgets.keepRecentTokens,
+        event.preparation.tokensBefore,
+        ctx.model,
       );
-      if (!plan || !plan.firstKeptEntryId) return undefined;
-      const out = await runCompaction(ctx, plan, event.customInstructions, event.signal, event.reason);
-      if (!out || !out.firstKeptEntryId) return undefined;
+      if (!plan && event.reason === "overflow" && budgets.keepRecentTokens > 0) {
+        plan = buildCompactionPlan(event.branchEntries, 0, event.preparation.tokensBefore, ctx.model);
+      }
+      if (!plan) return { cancel: true };
+      const out = await runCompaction(pi, ctx, plan, event.customInstructions, event.signal, event.reason);
+      if (!out) return event.signal.aborted ? { cancel: true } : undefined;
       return {
         compaction: {
           summary: out.summary,
-          firstKeptEntryId: out.firstKeptEntryId,
+          firstKeptEntryId: out.firstKeptEntryId as unknown as string,
           tokensBefore: out.tokensBefore,
           usage: out.usage,
           details: out.details,
@@ -525,60 +806,31 @@ export function createSelfCompactExtension(options: SelfCompactOptions = {}) {
 
     pi.on("turn_end", async (event, ctx) => {
       const model = ctx.model;
-      const settings = pi.getSettings().compaction;
-      if (event.outcome !== "completed" || !model || settings?.enabled === false) {
-        return undefined;
-      }
-      const branch = ctx.sessionManager.getBranch();
+      const rawSettings = pi.getSettings();
+      const compactionSettings = rawSettings.compaction;
+      if (event.outcome !== "completed" || !model || compactionSettings?.enabled === false) return undefined;
+
+      const budgets = resolveCompactionBudgets(options, rawSettings, model);
       const reported = ctx.getContextUsage()?.tokens;
-      const estimated = event.context.contextMessages.reduce(
-        (sum, msg) => sum + estimateTokens(msg),
-        0,
-      );
       const liveTokens =
-        typeof reported === "number" && reported > 0 ? Math.max(reported, estimated) : estimated;
-      const reserve = settings?.reserveTokens ?? DEFAULT_COMPACTION_SETTINGS.reserveTokens;
-      const ceiling = Math.max(1, Math.min(thresholdTokens, model.contextWindow - reserve));
+        typeof reported === "number" && reported > 0
+          ? reported
+          : event.context.contextMessages.reduce((sum, msg) => sum + estimateTokens(msg), 0);
+      const reserve = compactionSettings?.reserveTokens ?? DEFAULT_COMPACTION_SETTINGS.reserveTokens;
+      const windowCeiling = model.contextWindow > reserve ? model.contextWindow - reserve : budgets.thresholdTokens;
+      const ceiling = budgets.thresholdTokens < windowCeiling ? budgets.thresholdTokens : windowCeiling;
+      if (liveTokens < ceiling) return undefined;
 
-      let trigger: string | undefined;
-      let plan: CompactionPlan | undefined;
-      if (liveTokens >= ceiling) {
-        const allowSelfRetaining = event.toolResults.length === 0;
-        plan = buildCompactionPlan(branch, settings, undefined, liveTokens, allowSelfRetaining);
-        trigger = "threshold-200k";
-      } else if (selfCheckEnabled && event.toolResults.length > 0) {
-        const gate = countToolRoundsSinceGate(branch);
-        if (lastFallbackProbeRound !== undefined && gate.roundsSinceCompaction < lastFallbackProbeRound) {
-          lastFallbackProbeRound = undefined;
-        }
-        const sinceFallback =
-          lastFallbackProbeRound !== undefined
-            ? gate.roundsSinceCompaction - lastFallbackProbeRound
-            : undefined;
-        const hasProbed = gate.hasProbeSinceCompaction || sinceFallback !== undefined;
-        const roundsSinceLastProbe = gate.hasProbeSinceCompaction
-          ? Math.min(gate.roundsSinceProbe, sinceFallback ?? gate.roundsSinceProbe)
-          : (sinceFallback ?? gate.roundsSinceCompaction);
-        const periodReady = !hasProbed || roundsSinceLastProbe >= probePeriod;
-        if (
-          gate.roundsSinceCompaction >= minRound &&
-          liveTokens >= minProbeTokens &&
-          periodReady
-        ) {
-          plan = buildCompactionPlan(branch, settings, undefined, liveTokens, false);
-          if (plan && plan.evictedTokens >= minEvictableTokens) {
-            lastFallbackProbeRound = gate.roundsSinceCompaction;
-            if (await probeSelfCheck(pi, ctx, model, branch, event.context.llmMessages)) {
-              trigger = "selfcompact";
-            }
-          }
-        }
-      }
-
-      if (!trigger || !plan) return undefined;
-      const result = await runCompaction(ctx, plan, undefined, ctx.signal, trigger);
+      const plan = buildCompactionPlan(
+        ctx.sessionManager.getBranch(),
+        budgets.keepRecentTokens,
+        liveTokens,
+        model,
+      );
+      if (!plan) return undefined;
+      const result = await runCompaction(pi, ctx, plan, undefined, ctx.signal, "threshold");
       if (!result) return undefined;
-      lastFallbackProbeRound = undefined;
+
       return {
         entries: [
           {

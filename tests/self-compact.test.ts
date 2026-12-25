@@ -1,18 +1,33 @@
 import { describe, expect, it } from "vitest";
-import { SessionManager, buildSessionProjection, convertToLlm } from "@earendil-works/pi-coding-agent";
+import {
+  SessionManager,
+  buildSessionProjection,
+  convertToLlm,
+  type SlashCommandInfo,
+} from "@earendil-works/pi-coding-agent";
 import type { AssistantMessage, Model, Usage } from "@earendil-works/pi-ai";
 import {
+  DEFAULT_THRESHOLD_TOKENS,
+  SUFFIX_CLOSE_TAG,
+  SUFFIX_OPEN_TAG,
+  bracketContextSuffixMessages,
   buildCompactionPlan,
+  collectCandidateSkills,
   createSelfCompactExtension,
+  findLatestRemoteV2,
+  formatSkillLedger,
   injectRemoteV2Blob,
-  parseSelfCheckVerdict,
+  parseSkillTriage,
+  resolveCompactionBudgets,
   stripThinkBlocks,
   type RemoteV2Details,
+  type SkillLedgerItem,
 } from "../src/index.ts";
 
 function makeUsage(totalTokens: number, cacheRead = 0): Usage {
+  const input = totalTokens > cacheRead ? totalTokens - cacheRead : 0;
   return {
-    input: Math.max(0, totalTokens - cacheRead),
+    input,
     output: 32,
     cacheRead,
     cacheWrite: 0,
@@ -47,6 +62,16 @@ const OPENAI_MODEL: Model<"openai-responses"> = {
   maxTokens: 64_000,
 };
 
+const OTHER_PROXY_SAME_ID_MODEL: Model<"openai-responses"> = {
+  ...OPENAI_MODEL,
+  provider: "other-openai-proxy",
+};
+
+const COMPLETIONS_SAME_ID_MODEL: Model<"openai-completions"> = {
+  ...OPENAI_MODEL,
+  api: "openai-completions",
+};
+
 const ANTIGRAVITY_MODEL: Model<"google-interactions"> = {
   id: "gemini-4-carbon",
   name: "Gemini 4 Carbon",
@@ -60,71 +85,220 @@ const ANTIGRAVITY_MODEL: Model<"google-interactions"> = {
   maxTokens: 65_536,
 };
 
-describe("parseSelfCheckVerdict (zero-regex first-principles rubric)", () => {
-  it("fires only when C1=Y, C2=Y, C3=Y, and N1=N", () => {
-    const pass = parseSelfCheckVerdict([
-      "C1: Y -- \"completed verification\"",
-      "C2: Y -- 1. port is 8080 \"LISTEN 8080\"",
-      "C3: Y -- discovered active config path",
-      "N1: N -- latest read returned new schema",
-    ].join("\n"));
-    expect(pass.fire).toBe(true);
-    expect(pass.reason).toBe("first_principles_pass");
-    expect(pass.answers).toEqual({ C1: "Y", C2: "Y", C3: "Y", N1: "N" });
-  });
+function makeSkillCmd(name: string, path: string, baseDir?: string): SlashCommandInfo {
+  return {
+    name: "skill:" + name,
+    description: name + " description",
+    source: "skill",
+    sourceInfo: {
+      path,
+      source: "local",
+      scope: "user",
+      origin: "top-level",
+      baseDir: baseDir ?? path.slice(0, path.lastIndexOf("/")),
+    },
+  };
+}
 
-  it("strips <think> blocks so draft tokens inside thinking do not spoof answers", () => {
-    const raw = [
-      "<think>",
-      "C1: Y -- maybe?",
-      "C2: Y -- maybe?",
-      "C3: Y -- maybe?",
-      "N1: N -- maybe?",
-      "</think>",
-      "- C1: Yes -- \"done\"",
-      "- C2: No -- active negative hypothesis elimination across 7 files",
-      "- C3: Yes -- found 2 candidates",
-      "- N1: No -- new file read",
-    ].join("\n");
-    const verdict = parseSelfCheckVerdict(raw);
-    expect(verdict.fire).toBe(false);
-    expect(verdict.answers.C2).toBe("N");
-    expect(verdict.reason).toBe("rubric_hold");
-  });
+describe("resolveCompactionBudgets (configurable thresholdTokens & keepRecentTokens)", () => {
+  it("resolves defaults (200K / 20K), compaction & pi-self-compact sections, modelOverrides, strict integer env vars, and keepRecentTokens=0", () => {
+    const savedThresh = process.env.PI_COMPACT_THRESHOLD_TOKENS;
+    const savedKeep = process.env.PI_COMPACT_KEEP_RECENT_TOKENS;
+    delete process.env.PI_COMPACT_THRESHOLD_TOKENS;
+    delete process.env.PI_COMPACT_KEEP_RECENT_TOKENS;
 
-  it("rejects known violating cases: stuck (N1=Y), mid-thought (C1=N), no progress (C3=N), incomplete, and non-verdict words", () => {
-    const stuck = parseSelfCheckVerdict("C1: Y -- ok\nC2: Y -- ok\nC3: Y -- ok\nN1: Y -- 3 failed retries");
-    expect(stuck.fire).toBe(false);
-    expect(stuck.reason).toBe("rubric_hold");
+    try {
+      const def = resolveCompactionBudgets({}, {}, OPENAI_MODEL);
+      expect(def.thresholdTokens).toBe(DEFAULT_THRESHOLD_TOKENS);
+      expect(def.keepRecentTokens).toBe(20_000);
 
-    const midThought = parseSelfCheckVerdict("C1: N -- mid-step\nC2: Y -- ok\nC3: Y -- ok\nN1: N -- ok");
-    expect(midThought.fire).toBe(false);
+      const fromCompactionModelOverride = resolveCompactionBudgets(
+        {},
+        {
+          compaction: {
+            thresholdTokens: 175_000,
+            keepRecentTokens: 15_000,
+            modelOverrides: {
+              "openai/gpt-6.2-sol": { thresholdTokens: 220_000, keepRecentTokens: 12_000 },
+            },
+          },
+        },
+        OPENAI_MODEL,
+      );
+      expect(fromCompactionModelOverride.thresholdTokens).toBe(220_000);
+      expect(fromCompactionModelOverride.keepRecentTokens).toBe(12_000);
 
-    const noProgress = parseSelfCheckVerdict("C1: Y -- ok\nC2: Y -- ok\nC3: N -- identical\nN1: N -- ok");
-    expect(noProgress.fire).toBe(false);
+      const fromExtZero = resolveCompactionBudgets(
+        {},
+        { "pi-self-compact": { thresholdTokens: 160_000, keepRecentTokens: 0 } },
+        OPENAI_MODEL,
+      );
+      expect(fromExtZero.thresholdTokens).toBe(160_000);
+      expect(fromExtZero.keepRecentTokens).toBe(0);
 
-    const incomplete = parseSelfCheckVerdict("C1: Y -- ok\nC2: Y -- ok\nC3: Y -- ok");
-    expect(incomplete.fire).toBe(false);
-    expect(incomplete.reason).toBe("incomplete");
+      process.env.PI_COMPACT_THRESHOLD_TOKENS = "200k";
+      process.env.PI_COMPACT_KEEP_RECENT_TOKENS = "25_000";
+      const malformedEnv = resolveCompactionBudgets(
+        {},
+        { "pi-self-compact": { thresholdTokens: 180_000, keepRecentTokens: 10_000 } },
+        OPENAI_MODEL,
+      );
+      expect(malformedEnv.thresholdTokens).toBe(180_000);
+      expect(malformedEnv.keepRecentTokens).toBe(10_000);
 
-    const wordCollision = parseSelfCheckVerdict(
-      "C1: YesterdayNote\nC2: Y -- ok\nC3: Y -- ok\nN1: N -- ok",
-    );
-    expect(wordCollision.fire).toBe(false);
-    expect(wordCollision.answers.C1).toBeNull();
-
-    expect(stripThinkBlocks("before<THINK>hidden")).toBe("before");
+      process.env.PI_COMPACT_THRESHOLD_TOKENS = "150000";
+      process.env.PI_COMPACT_KEEP_RECENT_TOKENS = "25000";
+      const validEnv = resolveCompactionBudgets(
+        {},
+        { "pi-self-compact": { thresholdTokens: 180_000, keepRecentTokens: 10_000 } },
+        OPENAI_MODEL,
+      );
+      expect(validEnv.thresholdTokens).toBe(150_000);
+      expect(validEnv.keepRecentTokens).toBe(25_000);
+    } finally {
+      if (savedThresh === undefined) delete process.env.PI_COMPACT_THRESHOLD_TOKENS;
+      else process.env.PI_COMPACT_THRESHOLD_TOKENS = savedThresh;
+      if (savedKeep === undefined) delete process.env.PI_COMPACT_KEEP_RECENT_TOKENS;
+      else process.env.PI_COMPACT_KEEP_RECENT_TOKENS = savedKeep;
+    }
   });
 });
 
-describe("buildCompactionPlan & injectRemoteV2Blob (zero truncation & multi-cliff chaining)", () => {
-  it("preserves 50,000-char tool outputs verbatim in prefixMessages and chains Remote V2 blobs cleanly", () => {
+describe("closed-set skill detection & 4-label triage parser", () => {
+  const SKILLS: SlashCommandInfo[] = [
+    makeSkillCmd("software-design-philosophy", "/opt/skills/software-design-philosophy/SKILL.md"),
+    makeSkillCmd("cluster-ops", "/opt/skills/cluster-ops/SKILL.md"),
+    makeSkillCmd("pdf-latex", "/opt/skills/pdf-latex/SKILL.md"),
+    makeSkillCmd("top-single", "/opt/shared-skills/top-single.md", "/opt/shared-skills"),
+    makeSkillCmd("other-single", "/opt/shared-skills/other-single.md", "/opt/shared-skills"),
+    makeSkillCmd("untouched-skill", "/opt/skills/untouched-skill/SKILL.md"),
+  ];
+
+  it("ignores <available_skills> in system prompt, avoids false positives across shared parent dirs or filename prefixes, and prunes unloaded skills on /reload", () => {
     const sm = SessionManager.inMemory("/workspace");
-    sm.appendMessage({ role: "system", content: "System instructions", timestamp: 1 } as any);
-    sm.appendMessage({ role: "user", content: [{ type: "text", text: "Inspect large dump" }], timestamp: 2 });
+    sm.appendMessage({
+      role: "system",
+      content:
+        "<available_skills><skill><name>untouched-skill</name><location>/opt/skills/untouched-skill/SKILL.md</location></skill></available_skills>",
+      timestamp: 1,
+    } as any);
+    sm.appendMessage({
+      role: "user",
+      content: [
+        {
+          type: "text",
+          text: '<skill name="software-design-philosophy" location="/opt/skills/software-design-philosophy/SKILL.md">\nBody\n</skill>\n\nCheck /opt/shared-skills/top-single.md and /opt/shared-skills/other-single.md.bak',
+        },
+      ],
+      timestamp: 2,
+    });
     sm.appendMessage({
       role: "assistant",
-      content: [{ type: "toolCall", id: "call_1|fc_1", name: "read", arguments: { path: "big.log" } }],
+      content: [
+        {
+          type: "toolCall",
+          id: "c1|fc_1",
+          name: "codemode",
+          arguments: { code: 'const s = await t.skill("cluster-ops"); return s;' },
+        },
+      ],
+      api: OPENAI_MODEL.api,
+      provider: OPENAI_MODEL.provider,
+      model: OPENAI_MODEL.id,
+      usage: makeUsage(4000),
+      stopReason: "toolUse",
+      timestamp: 3,
+    });
+    sm.appendMessage({
+      role: "toolResult",
+      toolCallId: "c1|fc_1",
+      toolName: "codemode",
+      content: [{ type: "text", text: "ok" }],
+      nestedCalls: {
+        calls: [{ name: "read", arguments: { path: "/opt/skills/pdf-latex/references/guide.md" } }],
+      },
+      isError: false,
+      timestamp: 4,
+    } as any);
+
+    const proj = buildSessionProjection(sm.getBranch());
+    const prior: SkillLedgerItem[] = [
+      { name: "removed-after-reload", status: "ON_DEMAND", note: "old phase" },
+      { name: "cluster-ops", status: "ON_DEMAND", note: "deploy after tests" },
+    ];
+    const detected = collectCandidateSkills(proj.entries, prior, SKILLS);
+    expect(detected).toEqual(["cluster-ops", "software-design-philosophy", "pdf-latex", "top-single"]);
+    expect(detected.includes("other-single")).toBe(false);
+    expect(detected.includes("untouched-skill")).toBe(false);
+    expect(detected.includes("removed-after-reload")).toBe(false);
+
+    // Embedded paths under unrelated parent directories MUST NOT falsely match
+    const smEmbedded = SessionManager.inMemory("/workspace");
+    smEmbedded.appendMessage({
+      role: "user",
+      content: [
+        {
+          type: "text",
+          text: "Inspect /backup/opt/skills/untouched-skill/SKILL.md and /backup/opt/skills/untouched-skill/references/guide.md",
+        },
+      ],
+      timestamp: 10,
+    });
+    expect(collectCandidateSkills(buildSessionProjection(smEmbedded.getBranch()).entries, [], SKILLS)).toEqual([]);
+  });
+
+  it("parses 4-label triage, strips <think>, rejects hallucinated skills, and preserves ON_DEMAND across partial or malformed responses", () => {
+    const candidates = ["software-design-philosophy", "cluster-ops", "pdf-latex"];
+    const prior: SkillLedgerItem[] = [
+      { name: "cluster-ops", status: "ON_DEMAND", note: "7-node rollout after local verification" },
+    ];
+
+    const raw = [
+      "<think>",
+      "cluster-ops: COMPLETED -- draft thought",
+      "invented-skill: ACTIVE -- fake",
+      "</think>",
+      "- software-design-philosophy: ACTIVE -- module boundaries for compaction refactor",
+      "- invented-skill: ACTIVE -- should be ignored",
+      "- pdf-latex: IRRELEVANT -- checked earlier, unrelated",
+    ].join("\n");
+
+    const items = parseSkillTriage(raw, candidates, prior);
+    expect(items).toEqual([
+      {
+        name: "software-design-philosophy",
+        status: "ACTIVE",
+        note: "module boundaries for compaction refactor",
+      },
+      {
+        name: "cluster-ops",
+        status: "ON_DEMAND",
+        note: "7-node rollout after local verification",
+      },
+      {
+        name: "pdf-latex",
+        status: "IRRELEVANT",
+        note: "checked earlier, unrelated",
+      },
+    ]);
+
+    const malformed = parseSkillTriage("Unable to classify.", ["cluster-ops", "pdf-latex"], prior);
+    expect(malformed).toEqual([
+      { name: "cluster-ops", status: "ON_DEMAND", note: "7-node rollout after local verification" },
+      { name: "pdf-latex", status: "ON_DEMAND", note: "touched before compaction" },
+    ]);
+    expect(stripThinkBlocks("visible<THINK>unclosed")).toBe("visible");
+  });
+});
+
+describe("buildCompactionPlan, bracketContextSuffixMessages, injectRemoteV2Blob & strict provider/API isolation", () => {
+  it("sends full 0..T window to Remote V2, preserves mid-turn assistant cut points, and brackets kept suffix statelessly", () => {
+    const sm = SessionManager.inMemory("/workspace");
+    sm.appendMessage({ role: "system", content: "System instructions", timestamp: 1 } as any);
+    sm.appendMessage({ role: "user", content: [{ type: "text", text: "Start long tool loop" }], timestamp: 2 });
+    sm.appendMessage({
+      role: "assistant",
+      content: [{ type: "toolCall", id: "c1|fc_1", name: "read", arguments: { path: "big.log" } }],
       api: OPENAI_MODEL.api,
       provider: OPENAI_MODEL.provider,
       model: OPENAI_MODEL.id,
@@ -135,148 +309,149 @@ describe("buildCompactionPlan & injectRemoteV2Blob (zero truncation & multi-clif
     const hugeToolText = "LONG_EVIDENCE_HEADER_" + "X".repeat(50_000) + "_LONG_EVIDENCE_TAIL";
     sm.appendMessage({
       role: "toolResult",
-      toolCallId: "call_1|fc_1",
+      toolCallId: "c1|fc_1",
       toolName: "read",
       content: [{ type: "text", text: hugeToolText }],
       isError: false,
       timestamp: 4,
     });
-    const keptUserId = sm.appendMessage({
-      role: "user",
-      content: [{ type: "text", text: "Recent kept user message " + "K".repeat(800) }],
+
+    const keptAssistantId = sm.appendMessage({
+      role: "assistant",
+      content: [{ type: "toolCall", id: "c2|fc_2", name: "edit", arguments: { path: "app.ts", body: "Y".repeat(1200) } }],
+      api: OPENAI_MODEL.api,
+      provider: OPENAI_MODEL.provider,
+      model: OPENAI_MODEL.id,
+      usage: makeUsage(18_000),
+      stopReason: "toolUse",
       timestamp: 5,
     });
-    sm.appendMessage(makeAssistantText(OPENAI_MODEL, "Recent kept reply", 20_000));
-
-    const plan1 = buildCompactionPlan(sm.getBranch(), { keepRecentTokens: 200 });
-    expect(plan1).toBeDefined();
-    expect(plan1!.firstKeptEntryId).toBe(keptUserId);
-    const serializedPrefix = JSON.stringify(plan1!.prefixMessages);
-    expect(serializedPrefix.includes(hugeToolText)).toBe(true);
-    expect(serializedPrefix.includes("Recent kept user message")).toBe(false);
-
-    const v2Details: RemoteV2Details = {
-      kind: "openai-remote-v2",
-      marker: "[OpenAI Remote V2 encrypted compaction cmp_cliff1]",
-      model: OPENAI_MODEL.id,
-      id: "cmp_cliff1",
-      encryptedContent: "gAAAAAB_ENCRYPTED_BLOB_1",
-      trigger: "selfcompact",
-    };
-    sm.appendCompaction(v2Details.marker, plan1!.firstKeptEntryId, plan1!.tokensBefore, v2Details, true);
-
-    const fakePayload = {
-      model: OPENAI_MODEL.id,
-      input: [
-        { role: "developer", content: "System instructions" },
-        {
-          role: "user",
-          content: [{ type: "input_text", text: "<summary>\n" + v2Details.marker + "\n</summary>" }],
-        },
-        { role: "user", content: [{ type: "input_text", text: "Recent kept user message" }] },
-      ],
-    };
-    const injected = injectRemoteV2Blob(fakePayload, v2Details);
-    expect(injected).toBeDefined();
-    expect((injected!.input as any[])[1]).toEqual({
-      type: "compaction",
-      encrypted_content: "gAAAAAB_ENCRYPTED_BLOB_1",
-    });
-    expect(injectRemoteV2Blob(injected, v2Details)).toBeUndefined();
-    expect(injectRemoteV2Blob({ ...fakePayload, model: "other-model" }, v2Details)).toBeUndefined();
-
-    const splitTurnPayload = {
-      model: OPENAI_MODEL.id,
-      input: [
-        { role: "developer", content: "System instructions" },
-        { role: "user", content: "<summary>" + v2Details.marker + "</summary>" },
-        { type: "configuration_update", reasoning: { effort: "low" } },
-        { type: "configuration_update", reasoning: { effort: "high" } },
-        { type: "function_call", call_id: "c1", id: "fc_1", name: "read", arguments: "{}" },
-      ],
-    };
-    const splitInjected = injectRemoteV2Blob(splitTurnPayload, v2Details);
-    expect(splitInjected?.input).toEqual([
-      { role: "developer", content: "System instructions" },
-      { type: "compaction", encrypted_content: "gAAAAAB_ENCRYPTED_BLOB_1" },
-      { type: "function_call", call_id: "c1", id: "fc_1", name: "read", arguments: "{}" },
-    ]);
-
-    const keptUser2Id = sm.appendMessage({
-      role: "user",
-      content: [{ type: "text", text: "Turn after cliff 1 " + "Z".repeat(800) }],
-      timestamp: 7,
-    });
-    sm.appendMessage(makeAssistantText(OPENAI_MODEL, "Reply after cliff 1", 25_000));
-    const plan2 = buildCompactionPlan(sm.getBranch(), { keepRecentTokens: 200 });
-    expect(plan2).toBeDefined();
-    expect(plan2!.firstKeptEntryId).toBe(keptUser2Id);
-    expect(plan2!.previousV2?.encryptedContent).toBe("gAAAAAB_ENCRYPTED_BLOB_1");
-    expect(JSON.stringify(plan2!.prefixMessages).includes(hugeToolText)).toBe(false);
-
-    // Mid-turn assistant cut snaps forward to the next clean user turn boundary when one exists
-    const danglingAssistantId = sm.appendMessage(makeAssistantText(OPENAI_MODEL, "Dangling reply", 26_000));
-    const cleanNextUserId = sm.appendMessage({
-      role: "user",
-      content: [{ type: "text", text: "Clean user turn boundary" }],
-      timestamp: 9,
-    });
-    sm.appendMessage(makeAssistantText(OPENAI_MODEL, "Final reply", 27_000));
-    const snappedPlan = buildCompactionPlan(sm.getBranch(), { keepRecentTokens: 200 }, danglingAssistantId);
-    expect(snappedPlan?.firstKeptEntryId).toBe(cleanNextUserId);
-  });
-
-  it("excludes pre-Cliff-1 evicted messages and tool outputs from Cliff-2 prefixMessages", () => {
-    const sm = SessionManager.inMemory("/workspace");
-    sm.appendMessage({ role: "system", content: "System instructions", timestamp: 1 } as any);
     sm.appendMessage({
-      role: "user",
-      content: [{ type: "text", text: "PRE_CLIFF1_USER_FACT_DO_NOT_LEAK " + "A".repeat(600) }],
-      timestamp: 2,
-    });
-    sm.appendMessage(makeAssistantText(ANTIGRAVITY_MODEL, "PRE_CLIFF1_ASSISTANT_REPLY", 5_000));
-    const cliff1KeptId = sm.appendMessage({
-      role: "user",
-      content: [{ type: "text", text: "KEPT_ACROSS_CLIFF1_NOW_EVICTED_AT_CLIFF2 " + "B".repeat(600) }],
-      timestamp: 4,
-    });
-    sm.appendMessage(makeAssistantText(ANTIGRAVITY_MODEL, "POST_CLIFF1_WORK_DONE", 8_000));
-
-    const plan1 = buildCompactionPlan(sm.getBranch(), { keepRecentTokens: 150 });
-    expect(plan1?.firstKeptEntryId).toBe(cliff1KeptId);
-    sm.appendCompaction("CLIFF1_SUMMARY_CHECKPOINT", cliff1KeptId, plan1!.tokensBefore, { kind: "warm-prefix-summary" }, true);
-
-    const cliff2KeptId = sm.appendMessage({
-      role: "user",
-      content: [{ type: "text", text: "NEWEST_KEPT_AT_CLIFF2 " + "C".repeat(600) }],
+      role: "toolResult",
+      toolCallId: "c2|fc_2",
+      toolName: "edit",
+      content: [{ type: "text", text: "Edited app.ts" }],
+      isError: false,
       timestamp: 6,
     });
-    sm.appendMessage(makeAssistantText(ANTIGRAVITY_MODEL, "FINAL_KEPT_REPLY", 12_000));
+    sm.appendMessage({
+      role: "user",
+      content: [{ type: "text", text: "Also run tests" }],
+      timestamp: 7,
+    });
+    sm.appendMessage(makeAssistantText(OPENAI_MODEL, "Tests green", 20_000));
 
-    const plan2 = buildCompactionPlan(sm.getBranch(), { keepRecentTokens: 150 });
-    expect(plan2?.firstKeptEntryId).toBe(cliff2KeptId);
-    const cliff2Serialized = JSON.stringify(plan2!.prefixMessages);
-    expect(cliff2Serialized.includes("CLIFF1_SUMMARY_CHECKPOINT")).toBe(true);
-    expect(cliff2Serialized.includes("KEPT_ACROSS_CLIFF1_NOW_EVICTED_AT_CLIFF2")).toBe(true);
-    expect(cliff2Serialized.includes("PRE_CLIFF1_USER_FACT_DO_NOT_LEAK")).toBe(false);
-    expect(cliff2Serialized.includes("PRE_CLIFF1_ASSISTANT_REPLY")).toBe(false);
-    expect(cliff2Serialized.includes("NEWEST_KEPT_AT_CLIFF2")).toBe(false);
+    const plan = buildCompactionPlan(sm.getBranch(), 300, undefined, OPENAI_MODEL);
+    expect(plan).toBeDefined();
+    expect(plan!.firstKeptEntryId).toBe(keptAssistantId);
+    expect(plan!.hasKeptSuffix).toBe(true);
+    expect(JSON.stringify(plan!.fullMessages).includes(hugeToolText)).toBe(true);
+    expect(JSON.stringify(plan!.fullMessages).includes("Tests green")).toBe(true);
+    expect(JSON.stringify(plan!.evictedPrefixMessages).includes("Tests green")).toBe(false);
+
+    const ledger = formatSkillLedger([{ name: "cluster-ops", status: "ON_DEMAND", note: "rollout phase" }]);
+    const v2: RemoteV2Details = {
+      kind: "openai-remote-v2",
+      marker: "[OpenAI Remote V2 encrypted compaction cmp_1]",
+      provider: OPENAI_MODEL.provider,
+      api: OPENAI_MODEL.api,
+      model: OPENAI_MODEL.id,
+      id: "cmp_1",
+      encryptedContent: "gAAAAAB_BLOB_1",
+      trigger: "threshold",
+      hasTaggedSuffix: true,
+      skillLedger: ledger,
+    };
+    sm.appendCompaction(v2.marker + "\n\n" + ledger, keptAssistantId, 20_000, v2, true);
+    sm.appendMessage({ role: "user", content: [{ type: "text", text: "Post-compaction prompt" }], timestamp: 8 });
+
+    const projVisible = buildSessionProjection(sm.getBranch()).messages.filter((m) => m.role !== "system");
+    const bracketed = bracketContextSuffixMessages(projVisible, sm.getBranch(), OPENAI_MODEL)!;
+    expect(bracketed).toBeDefined();
+    expect(JSON.stringify(bracketed[1])).toContain(SUFFIX_OPEN_TAG);
+    expect(JSON.stringify(bracketed[6])).toContain(SUFFIX_CLOSE_TAG);
+    expect(JSON.stringify(bracketed[7])).toContain("Post-compaction prompt");
+
+    const standalonePayload = {
+      model: OPENAI_MODEL.id,
+      input: [
+        { role: "developer", content: "System instructions" },
+        { role: "user", content: "<summary>" + v2.marker + "</summary>" },
+        { type: "configuration_update", reasoning: { effort: "high" } },
+        { role: "user", content: [{ type: "input_text", text: SUFFIX_CLOSE_TAG }] },
+      ],
+    };
+    expect(injectRemoteV2Blob(standalonePayload, v2)?.input).toEqual([
+      { role: "developer", content: "System instructions" },
+      { type: "compaction", encrypted_content: "gAAAAAB_BLOB_1" },
+      { role: "user", content: [{ type: "input_text", text: ledger }] },
+      { role: "user", content: [{ type: "input_text", text: SUFFIX_OPEN_TAG }] },
+      { role: "user", content: [{ type: "input_text", text: SUFFIX_CLOSE_TAG }] },
+    ]);
+  });
+
+  it("strictly isolates Remote V2 encrypted state across providers, APIs, and legacy missing-provider entries", () => {
+    const sm = SessionManager.inMemory("/workspace");
+    const u1 = sm.appendMessage({ role: "user", content: [{ type: "text", text: "Turn 1 " + "A".repeat(800) }], timestamp: 1 });
+    sm.appendMessage(makeAssistantText(OPENAI_MODEL, "Ans 1", 10_000));
+    const v2Details: RemoteV2Details = {
+      kind: "openai-remote-v2",
+      marker: "[OpenAI Remote V2 encrypted compaction cmp_iso]",
+      provider: "openai",
+      api: "openai-responses",
+      model: "gpt-6.2-sol",
+      encryptedContent: "gAAAAAB_PROVIDER_A",
+      trigger: "threshold",
+      hasTaggedSuffix: true,
+    };
+    sm.appendCompaction(v2Details.marker, u1, 10_000, v2Details, true);
+    sm.appendMessage({ role: "user", content: [{ type: "text", text: "Turn 2 " + "B".repeat(800) }], timestamp: 2 });
+    sm.appendMessage(makeAssistantText(OPENAI_MODEL, "Ans 2", 12_000));
+
+    const branch = sm.getBranch();
+    expect(findLatestRemoteV2(branch, OPENAI_MODEL)?.encryptedContent).toBe("gAAAAAB_PROVIDER_A");
+    expect(findLatestRemoteV2(branch, OTHER_PROXY_SAME_ID_MODEL)).toBeUndefined();
+    expect(findLatestRemoteV2(branch, COMPLETIONS_SAME_ID_MODEL)).toBeUndefined();
+    expect(findLatestRemoteV2(branch, undefined)).toBeUndefined();
+
+    const smLegacy = SessionManager.inMemory("/workspace");
+    const lu = smLegacy.appendMessage({ role: "user", content: [{ type: "text", text: "Legacy" }], timestamp: 1 });
+    smLegacy.appendCompaction("[OpenAI Remote V2 encrypted compaction cmp_v010]", lu, 5_000, {
+      kind: "openai-remote-v2",
+      marker: "[OpenAI Remote V2 encrypted compaction cmp_v010]",
+      model: "gpt-6.2-sol",
+      encryptedContent: "gAAAAAB_LEGACY",
+      trigger: "threshold",
+      hasTaggedSuffix: false,
+    }, true);
+    expect(findLatestRemoteV2(smLegacy.getBranch(), OTHER_PROXY_SAME_ID_MODEL)).toBeUndefined();
   });
 });
 
-describe("createSelfCompactExtension (triggers, backends, fallback & controlled disable)", () => {
-  function buildHarness(model: Model<any>, options: Parameters<typeof createSelfCompactExtension>[0], streamHandler: (messages: any[], opts: any) => Promise<{ message: AssistantMessage; payload?: any }>) {
+describe("createSelfCompactExtension (multi-cliff ON_DEMAND persistence, /reload pruning, stateless suffix balance & manual /compact)", () => {
+  function buildHarness(
+    initialModel: Model<any>,
+    options: Parameters<typeof createSelfCompactExtension>[0],
+    initialSkills: SlashCommandInfo[],
+    streamHandler: (messages: any[], opts: any, activeModel: Model<any>) => Promise<AssistantMessage>,
+  ) {
     const sm = SessionManager.inMemory("/workspace");
     sm.appendMessage({ role: "system", content: "System prompt", timestamp: 1 } as any);
     const handlers = new Map<string, Function>();
     const usageRecords: any[] = [];
+    let settingsObj: any = {
+      compaction: { enabled: true, keepRecentTokens: 150, reserveTokens: 16_384 },
+    };
+    let skillsList = [...initialSkills];
+
     const ext = createSelfCompactExtension(options);
     const pi: any = {
       on(event: string, fn: Function) {
         handlers.set(event, fn);
         return () => {};
       },
-      getSettings: () => ({ compaction: { enabled: true, keepRecentTokens: 100, reserveTokens: 16_384 } }),
+      getSettings: () => settingsObj,
+      getCommands: () => skillsList,
       appendUsage: (rec: any) => {
         usageRecords.push(rec);
         sm.appendUsage(rec.kind, rec.provider, rec.model, rec.usage, rec.note);
@@ -286,57 +461,94 @@ describe("createSelfCompactExtension (triggers, backends, fallback & controlled 
 
     let liveTokens = 10_000;
     const ctx: any = {
-      model,
+      model: initialModel,
+      thinkingLevel: "high",
       signal: undefined,
       sessionManager: sm,
-      getContextUsage: () => ({ tokens: liveTokens, contextWindow: model.contextWindow, percent: 10 }),
+      getContextUsage: () => ({ tokens: liveTokens, contextWindow: ctx.model.contextWindow, percent: 10 }),
       modelRegistry: {
-        streamSimple(_m: any, context: { messages: any[] }, opts: any) {
+        streamSimple(m: any, context: { messages: any[] }, opts: any) {
           return {
-            result: async () => {
-              const out = await streamHandler(context.messages, opts);
-              return out.message;
-            },
+            result: () => streamHandler(context.messages, opts, m),
           };
         },
       },
     };
 
-    const addToolRound = (round: number, tokens: number) => {
-      liveTokens = tokens;
+    const commitDrafts = (drafts: any[] | undefined) => {
+      for (const d of drafts ?? []) {
+        if (d.type === "compaction") {
+          sm.appendCompaction(d.summary, d.firstKeptEntryId, liveTokens, d.details, true, d.usage);
+        }
+      }
+    };
+
+    const buildProviderRequest = () => {
+      const visible = buildSessionProjection(sm.getBranch()).messages.filter((m) => m.role !== "system");
+      const afterContext = handlers.get("context")!({ type: "context", messages: visible }, ctx)?.messages ?? visible;
+      const llm = convertToLlm(afterContext);
+      const payload = {
+        model: ctx.model.id,
+        input: [
+          { role: "developer", content: "System prompt" },
+          ...llm.map((m) => ({
+            role: m.role === "user" ? "user" : m.role,
+            content:
+              typeof m.content === "string"
+                ? m.content
+                : Array.isArray(m.content) && m.content.length === 1 && m.content[0]?.type === "text"
+                  ? [{ type: "input_text", text: m.content[0].text }]
+                  : JSON.stringify(m.content),
+          })),
+        ],
+      };
+      return handlers.get("before_provider_request")!({ type: "before_provider_request", payload }, ctx) ?? payload;
+    };
+
+    const runTurn = async (userText: string, toolPath: string | null, reportedTokens: number) => {
+      liveTokens = reportedTokens;
+      const m = ctx.model;
       sm.appendMessage({
         role: "user",
-        content: [{ type: "text", text: "Round " + round + " " + "U".repeat(500) }],
-        timestamp: round * 10,
+        content: [{ type: "text", text: userText }],
+        timestamp: Date.now(),
       });
-      const assistantMsg: AssistantMessage = {
-        role: "assistant",
-        content: [{ type: "toolCall", id: "c" + round + "|fc_" + round, name: "bash", arguments: { cmd: "ls" } }],
-        api: model.api,
-        provider: model.provider,
-        model: model.id,
-        usage: makeUsage(tokens),
-        stopReason: "toolUse",
-        timestamp: round * 10 + 1,
-      };
-      sm.appendMessage(assistantMsg);
-      const toolResult: any = {
-        role: "toolResult",
-        toolCallId: "c" + round + "|fc_" + round,
-        toolName: "bash",
-        content: [{ type: "text", text: "Result " + round + " " + "R".repeat(500) }],
-        isError: false,
-        timestamp: round * 10 + 2,
-      };
-      sm.appendMessage(toolResult);
+      let assistantMsg: AssistantMessage;
+      const toolResults: any[] = [];
+      if (toolPath) {
+        assistantMsg = {
+          role: "assistant",
+          content: [{ type: "toolCall", id: "tc|fc_1", name: "read", arguments: { path: toolPath } }],
+          api: m.api,
+          provider: m.provider,
+          model: m.id,
+          usage: makeUsage(reportedTokens),
+          stopReason: "toolUse",
+          timestamp: Date.now(),
+        };
+        sm.appendMessage(assistantMsg);
+        const tr = {
+          role: "toolResult",
+          toolCallId: "tc|fc_1",
+          toolName: "read",
+          content: [{ type: "text", text: "Content of " + toolPath + " " + "B".repeat(500) }],
+          isError: false,
+          timestamp: Date.now(),
+        };
+        sm.appendMessage(tr as any);
+        toolResults.push(tr);
+      } else {
+        assistantMsg = makeAssistantText(m, "Reply " + "A".repeat(500), reportedTokens);
+        sm.appendMessage(assistantMsg);
+      }
       const proj = buildSessionProjection(sm.getBranch());
-      return handlers.get("turn_end")!(
+      const res = await handlers.get("turn_end")!(
         {
           type: "turn_end",
           outcome: "completed",
-          turnIndex: round,
+          turnIndex: 0,
           message: assistantMsg,
-          toolResults: [toolResult],
+          toolResults,
           context: {
             contextEntries: proj.entries,
             contextMessages: proj.messages,
@@ -347,340 +559,279 @@ describe("createSelfCompactExtension (triggers, backends, fallback & controlled 
         },
         ctx,
       );
+      commitDrafts(res?.entries);
+      return res;
     };
 
-    return { sm, handlers, ctx, usageRecords, addToolRound, setLiveTokens: (t: number) => { liveTokens = t; } };
+    return {
+      sm,
+      handlers,
+      ctx,
+      usageRecords,
+      runTurn,
+      buildProviderRequest,
+      setSettings: (next: any) => {
+        settingsObj = next;
+      },
+      setSkills: (next: SlashCommandInfo[]) => {
+        skillsList = next;
+      },
+      setModel: (next: Model<any>) => {
+        ctx.model = next;
+      },
+    };
   }
 
-  it("runs SelfCompact probe after minRound/minProbeTokens/probePeriod and executes OpenAI Remote V2 compaction", async () => {
+  it("skips skill triage (0 extra calls) when no skills were touched, honors compaction.thresholdTokens, and does NOT inflate reported tokens", async () => {
     const calls: string[] = [];
-    let probeCount = 0;
-    const h = buildHarness(
-      OPENAI_MODEL,
-      { thresholdTokens: 200_000, minProbeTokens: 70_000, minEvictableTokens: 500, minRound: 3, probePeriod: 2, selfCheckEnabled: true },
-      async (messages, opts) => {
-        if (opts?.toolChoice === "none") {
-          probeCount += 1;
-          calls.push("probe:" + opts.reasoning);
-          const verdictText = probeCount === 1
-            ? "C1: Y -- ok\nC2: Y -- ok\nC3: Y -- ok\nN1: Y -- stuck retry"
-            : "C1: Y -- closed\nC2: Y -- concise\nC3: Y -- new fact\nN1: N -- progressing";
-          return { message: makeAssistantText(OPENAI_MODEL, verdictText, 85_000) };
-        }
-        calls.push("remote-v2");
-        const mutated = await opts.onPayload({
-          model: OPENAI_MODEL.id,
-          max_output_tokens: 4096,
-          input: [
-            { role: "developer", content: "System prompt" },
-            { role: "user", content: [{ type: "input_text", text: "Round 1" }] },
-            { type: "configuration_update", reasoning: { effort: "high" } },
-          ],
-        });
-        expect(mutated.max_output_tokens).toBeUndefined();
-        expect(mutated.input[mutated.input.length - 1]).toEqual({ type: "compaction_trigger" });
-        expect(mutated.input.some((x: any) => x.type === "configuration_update")).toBe(false);
-        opts.onProviderStreamEvent({
-          type: "response.output_item.done",
-          item: { type: "compaction", id: "cmp_unit_1", encrypted_content: "gAAAAAB_UNIT_1" },
-        });
-        return { message: makeAssistantText(OPENAI_MODEL, "", 85_000) };
-      },
-    );
-
-    expect(await h.addToolRound(1, 80_000)).toBeUndefined();
-    expect(await h.addToolRound(2, 85_000)).toBeUndefined();
-    expect(calls).toEqual([]);
-
-    // Round 3 passes minRound=3 & minProbeTokens=70_000, probe #1 returns N1=Y (hold) -> no compaction
-    expect(await h.addToolRound(3, 90_000)).toBeUndefined();
-    expect(calls).toEqual(["probe:low"]);
-
-    // Round 4 skipped due to probePeriod=2
-    expect(await h.addToolRound(4, 95_000)).toBeUndefined();
-    expect(calls).toEqual(["probe:low"]);
-
-    // Round 5 probes again, passes C1&C2&C3&!N1, executes OpenAI Remote V2
-    const boundary = await h.addToolRound(5, 100_000);
-    expect(calls).toEqual(["probe:low", "probe:low", "remote-v2"]);
-    expect(h.usageRecords.length).toBe(2);
-    expect(boundary?.entries?.[0]?.type).toBe("compaction");
-    expect(boundary.entries[0].details.kind).toBe("openai-remote-v2");
-    expect(boundary.entries[0].details.encryptedContent).toBe("gAAAAAB_UNIT_1");
-    expect(boundary.entries[0].details.trigger).toBe("selfcompact");
-  });
-
-  it("supports controlled disable of SelfCompact probe while firing deterministic 200K ceiling compaction", async () => {
-    const calls: string[] = [];
-    const h = buildHarness(
-      ANTIGRAVITY_MODEL,
-      { thresholdTokens: 200_000, minProbeTokens: 70_000, selfCheckEnabled: false },
-      async (messages, opts) => {
-        calls.push("warm-summary:" + String(opts?.toolChoice));
-        const joined = JSON.stringify(messages);
-        expect(joined.includes("Round 1")).toBe(true);
-        return { message: makeAssistantText(ANTIGRAVITY_MODEL, "Active state: port=9000, verified clean.", 205_000) };
-      },
-    );
-
-    for (let r = 1; r <= 5; r++) {
-      expect(await h.addToolRound(r, 120_000)).toBeUndefined();
-    }
-    expect(calls).toEqual([]);
-
-    const ceilingResult = await h.addToolRound(6, 205_000);
-    expect(calls).toEqual(["warm-summary:none"]);
-    expect(ceilingResult?.entries?.[0]?.summary).toBe("Active state: port=9000, verified clean.");
-    expect(ceilingResult.entries[0].details).toEqual({
-      kind: "warm-prefix-summary",
-      model: "gemini-4-carbon",
-      trigger: "threshold-200k",
+    const h = buildHarness(OPENAI_MODEL, {}, [
+      makeSkillCmd("cluster-ops", "/opt/skills/cluster-ops/SKILL.md"),
+    ], async (_messages, opts) => {
+      calls.push(opts?.toolChoice === "none" ? "triage" : "remote-v2");
+      opts.onProviderStreamEvent({
+        type: "response.output_item.done",
+        item: { type: "compaction", id: "cmp_fast", encrypted_content: "gAAAAAB_FAST" },
+      });
+      return makeAssistantText(OPENAI_MODEL, "", 165_000);
     });
+
+    h.setSettings({
+      compaction: {
+        enabled: true,
+        reserveTokens: 16_384,
+        thresholdTokens: 160_000,
+        keepRecentTokens: 150,
+      },
+    });
+
+    const early = await h.runTurn("Z".repeat(900_000), null, 140_000);
+    expect(early).toBeUndefined();
+    expect(calls).toEqual([]);
+
+    const hit = await h.runTurn("Cross ceiling cleanly", null, 165_000);
+    expect(calls).toEqual(["remote-v2"]);
+    expect(hit?.entries?.length).toBe(1);
+    expect(hit.entries[0].type).toBe("compaction");
   });
 
-  it("falls back to warm-prefix summary if an OpenAI-Responses proxy lacks compaction_trigger", async () => {
-    const steps: string[] = [];
-    const h = buildHarness(
-      OPENAI_MODEL,
-      { thresholdTokens: 50_000, selfCheckEnabled: false },
-      async (_messages, opts) => {
-        if (opts?.transport === "sse") {
-          steps.push("v2-attempt");
-          return {
-            message: {
-              ...makeAssistantText(OPENAI_MODEL, "", 55_000),
-              stopReason: "error",
-              errorMessage: "compaction_trigger unsupported by upstream proxy",
-            },
-          };
+  it("carries ON_DEMAND skills across Cliff 1 -> Cliff 2, prunes disabled skills on /reload (Cliff 3), and projects 1-to-1 balanced suffix tags without session tree pollution", async () => {
+    const triagePrompts: string[] = [];
+    let cliff = 0;
+    const allSkills = [
+      makeSkillCmd("software-design-philosophy", "/opt/skills/software-design-philosophy/SKILL.md"),
+      makeSkillCmd("cluster-ops", "/opt/skills/cluster-ops/SKILL.md"),
+      makeSkillCmd("pdf-latex", "/opt/skills/pdf-latex/SKILL.md"),
+    ];
+
+    const h = buildHarness(OPENAI_MODEL, {}, allSkills, async (messages, opts) => {
+      if (opts?.toolChoice === "none") {
+        const prompt = JSON.stringify(messages[messages.length - 1]);
+        triagePrompts.push(prompt);
+        if (triagePrompts.length === 1) {
+          return makeAssistantText(
+            OPENAI_MODEL,
+            [
+              "software-design-philosophy: ACTIVE -- module boundary refactor",
+              "cluster-ops: ON_DEMAND -- multi-node rollout after unit tests pass",
+              "pdf-latex: IRRELEVANT -- checked and unrelated",
+            ].join("\n"),
+            100_000,
+          );
         }
-        steps.push("fallback-warm-summary");
-        return { message: makeAssistantText(OPENAI_MODEL, "Fallback checkpoint summary", 55_000) };
-      },
-    );
-
-    await h.addToolRound(1, 20_000);
-    const res = await h.addToolRound(2, 55_000);
-    expect(steps).toEqual(["v2-attempt", "fallback-warm-summary"]);
-    expect(res?.entries?.[0]?.summary).toBe("Fallback checkpoint summary");
-    expect(res.entries[0].details.kind).toBe("warm-prefix-summary");
-  });
-
-  it("reconstructs tool-round counts on a resumed session without resetting to zero", async () => {
-    const sm = SessionManager.inMemory("/workspace");
-    sm.appendMessage({ role: "system", content: "System prompt", timestamp: 1 } as any);
-    for (let r = 1; r <= 2; r++) {
-      sm.appendMessage({ role: "user", content: [{ type: "text", text: "Prior " + r + " " + "P".repeat(400) }], timestamp: r * 10 });
-      sm.appendMessage({
-        role: "assistant",
-        content: [{ type: "toolCall", id: "p" + r + "|fc_" + r, name: "read", arguments: { path: "a" } }],
-        api: ANTIGRAVITY_MODEL.api, provider: ANTIGRAVITY_MODEL.provider, model: ANTIGRAVITY_MODEL.id,
-        usage: makeUsage(80_000), stopReason: "toolUse", timestamp: r * 10 + 1,
+        return makeAssistantText(
+          OPENAI_MODEL,
+          [
+            "software-design-philosophy: COMPLETED -- refactor verified",
+            "cluster-ops: ON_DEMAND -- wait until Phase 3 rollout",
+            "pdf-latex: IRRELEVANT -- unrelated",
+          ].join("\n"),
+          100_000,
+        );
+      }
+      cliff += 1;
+      opts.onProviderStreamEvent({
+        type: "response.output_item.done",
+        item: { type: "compaction", id: "cmp_c" + cliff, encrypted_content: "gAAAAAB_C" + cliff },
       });
-      sm.appendMessage({
-        role: "toolResult", toolCallId: "p" + r + "|fc_" + r, toolName: "read",
-        content: [{ type: "text", text: "Out " + r + " " + "Q".repeat(400) }], isError: false, timestamp: r * 10 + 2,
-      });
-    }
+      return makeAssistantText(OPENAI_MODEL, "", 100_000);
+    });
 
-    let probedOnResumeRound = false;
-    const handlers = new Map<string, Function>();
-    createSelfCompactExtension({ thresholdTokens: 200_000, minProbeTokens: 70_000, minEvictableTokens: 300, minRound: 3, probePeriod: 2, selfCheckEnabled: true })({
-      on(ev: string, fn: Function) { handlers.set(ev, fn); return () => {}; },
-      getSettings: () => ({ compaction: { enabled: true, keepRecentTokens: 100, reserveTokens: 16_384 } }),
-      appendUsage: (rec: any) => sm.appendUsage(rec.kind, rec.provider, rec.model, rec.usage, rec.note),
-    } as any);
+    h.setSettings({
+      compaction: { enabled: true, reserveTokens: 16_384 },
+      "pi-self-compact": { thresholdTokens: 100_000, keepRecentTokens: 250 },
+    });
 
-    // Simulate attaching to an existing resumed session (2 prior rounds + 1 new round = 3 === minRound)
-    handlers.get("session_start")?.({}, {});
-    sm.appendMessage({ role: "user", content: [{ type: "text", text: "Resumed round 3 " + "R".repeat(400) }], timestamp: 30 });
-    const a3: AssistantMessage = {
-      role: "assistant",
-      content: [{ type: "toolCall", id: "p3|fc_3", name: "read", arguments: { path: "b" } }],
-      api: ANTIGRAVITY_MODEL.api, provider: ANTIGRAVITY_MODEL.provider, model: ANTIGRAVITY_MODEL.id,
-      usage: makeUsage(90_000), stopReason: "toolUse", timestamp: 31,
-    };
-    sm.appendMessage(a3);
-    const tr3: any = {
-      role: "toolResult", toolCallId: "p3|fc_3", toolName: "read",
-      content: [{ type: "text", text: "Out 3" }], isError: false, timestamp: 32,
-    };
-    sm.appendMessage(tr3);
-    const proj = buildSessionProjection(sm.getBranch());
-
-    const res = await handlers.get("turn_end")!(
-      {
-        type: "turn_end", outcome: "completed", turnIndex: 3, message: a3, toolResults: [tr3],
-        context: { contextEntries: proj.entries, contextMessages: proj.messages, llmMessages: convertToLlm(proj.messages), pendingMessages: [], canContinue: true },
-      },
-      {
-        model: ANTIGRAVITY_MODEL, signal: undefined, sessionManager: sm,
-        getContextUsage: () => ({ tokens: 90_000, contextWindow: 400_000, percent: 22.5 }),
-        modelRegistry: {
-          streamSimple: (_m: any, _c: any, opts: any) => ({
-            result: async () => {
-              if (opts?.reasoning === "low" && !probedOnResumeRound) {
-                probedOnResumeRound = true;
-                return makeAssistantText(ANTIGRAVITY_MODEL, "C1: Y -- ok\nC2: Y -- ok\nC3: Y -- ok\nN1: N -- ok", 90_000);
-              }
-              return makeAssistantText(ANTIGRAVITY_MODEL, "Resumed session summary", 90_000);
-            },
-          }),
-        },
-      },
+    await h.runTurn(
+      '<skill name="software-design-philosophy" location="/opt/skills/software-design-philosophy/SKILL.md">\nBody ' + "S".repeat(1200) + "\n</skill>",
+      "/opt/skills/cluster-ops/SKILL.md",
+      60_000,
     );
-    expect(probedOnResumeRound).toBe(true);
-    expect(res?.entries?.[0]?.summary).toBe("Resumed session summary");
+    await h.runTurn("Intermediate work " + "M".repeat(1200), "/workspace/src/a.ts", 85_000);
+    const c1 = await h.runTurn("Inspect pdf-latex", "/opt/skills/pdf-latex/SKILL.md", 105_000);
+    expect(c1).toBeDefined();
+    expect(triagePrompts.length).toBe(1);
+
+    await h.runTurn("Write unit tests " + "W".repeat(400), "/workspace/src/index.ts", 82_000);
+    await h.runTurn("Run suite", "/workspace/tests/self-compact.test.ts", 108_000);
+    expect(triagePrompts.length).toBe(2);
+    expect(triagePrompts[1]).toContain("cluster-ops (previous: ON_DEMAND -- multi-node rollout after unit tests pass)");
+
+    const req2 = h.buildProviderRequest();
+    expect(req2.input[1]).toEqual({ type: "compaction", encrypted_content: "gAAAAAB_C2" });
+    expect(JSON.stringify(req2.input[2])).toContain("cluster-ops: ON_DEMAND -- wait until Phase 3 rollout");
+    expect(req2.input.filter((x: any) => JSON.stringify(x).includes(SUFFIX_OPEN_TAG)).length).toBe(1);
+    expect(req2.input.filter((x: any) => JSON.stringify(x).includes(SUFFIX_CLOSE_TAG)).length).toBe(1);
+
+    h.setModel(OTHER_PROXY_SAME_ID_MODEL);
+    const crossReq = h.buildProviderRequest();
+    expect(crossReq.input.filter((x: any) => JSON.stringify(x).includes(SUFFIX_OPEN_TAG)).length).toBe(0);
+    expect(crossReq.input.filter((x: any) => JSON.stringify(x).includes(SUFFIX_CLOSE_TAG)).length).toBe(0);
+    h.setModel(OPENAI_MODEL);
+
+    h.setSkills([makeSkillCmd("software-design-philosophy", "/opt/skills/software-design-philosophy/SKILL.md")]);
+    await h.runTurn("Post-reload work " + "P".repeat(1200), "/workspace/src/b.ts", 85_000);
+    await h.runTurn("Trigger Cliff 3", "/workspace/src/c.ts", 106_000);
+    expect(triagePrompts.length).toBe(3);
+    expect(triagePrompts[2]).toContain("software-design-philosophy");
+    expect(triagePrompts[2]).not.toContain("cluster-ops");
   });
 
-  it("compacts via self-retaining firstKeptEntryId=null when a single huge completed turn hits the 200K ceiling", async () => {
-    const sm = SessionManager.inMemory("/workspace");
-    sm.appendMessage({ role: "system", content: "System prompt", timestamp: 1 } as any);
-    sm.appendMessage({ role: "user", content: [{ type: "text", text: "Huge single turn " + "H".repeat(2_000) }], timestamp: 2 });
-    const a1 = makeAssistantText(ANTIGRAVITY_MODEL, "Short reply", 205_000);
-    sm.appendMessage(a1);
-
-    const handlers = new Map<string, Function>();
-    createSelfCompactExtension({ thresholdTokens: 200_000 })({
-      on(ev: string, fn: Function) { handlers.set(ev, fn); return () => {}; },
-      getSettings: () => ({ compaction: { enabled: true, keepRecentTokens: 20_000, reserveTokens: 16_384 } }),
-      appendUsage: () => {},
-    } as any);
-
-    const proj = buildSessionProjection(sm.getBranch());
-    const out = await handlers.get("turn_end")!(
-      {
-        type: "turn_end", outcome: "completed", turnIndex: 1, message: a1, toolResults: [],
-        context: { contextEntries: proj.entries, contextMessages: proj.messages, llmMessages: convertToLlm(proj.messages), pendingMessages: [], canContinue: false },
-      },
-      {
-        model: ANTIGRAVITY_MODEL, signal: undefined, sessionManager: sm,
-        getContextUsage: () => ({ tokens: 205_000, contextWindow: 400_000, percent: 51.25 }),
-        modelRegistry: {
-          streamSimple: () => ({
-            result: async () => makeAssistantText(ANTIGRAVITY_MODEL, "Self-retaining 200K checkpoint", 205_000),
-          }),
-        },
-      },
-    );
-    expect(out?.entries?.[0]?.type).toBe("compaction");
-    expect(out.entries[0].firstKeptEntryId).toBeNull();
-    expect(out.entries[0].summary).toBe("Self-retaining 200K checkpoint");
-  });
-
-  it("defaults to pure 200K threshold compaction (SelfCompact probe off unless opted in) and enforces minEvictableTokens", async () => {
-    const defaultCalls: string[] = [];
-    const hDefault = buildHarness(
+  it("handles repeated manual /compact, manual keepRecentTokens=0 (self-ID sentinel, not empty string), and manual /compact <customInstructions>", async () => {
+    const seenPrompts: string[] = [];
+    let manualSeq = 0;
+    const h = buildHarness(
       OPENAI_MODEL,
       {},
-      async (_messages, opts) => {
+      [makeSkillCmd("cluster-ops", "/opt/skills/cluster-ops/SKILL.md")],
+      async (messages, opts, activeModel) => {
         if (opts?.toolChoice === "none") {
-          defaultCalls.push("probe");
-          return { message: makeAssistantText(OPENAI_MODEL, "C1: Y -- ok\nC2: Y -- ok\nC3: Y -- ok\nN1: N -- ok", 180_000) };
+          const last = JSON.stringify(messages[messages.length - 1]);
+          seenPrompts.push(last);
+          if (last.includes("Skills to classify:")) {
+            return makeAssistantText(activeModel, "cluster-ops: ON_DEMAND -- rollout after review", 30_000);
+          }
+          return makeAssistantText(activeModel, "Custom focused checkpoint summary.", 35_000);
         }
-        defaultCalls.push("remote-v2");
+        manualSeq += 1;
         opts.onProviderStreamEvent({
           type: "response.output_item.done",
-          item: { type: "compaction", id: "cmp_200k", encrypted_content: "gAAAAAB_200K" },
+          item: { type: "compaction", id: "cmp_m" + manualSeq, encrypted_content: "gAAAAAB_M" + manualSeq },
         });
-        return { message: makeAssistantText(OPENAI_MODEL, "", 202_000) };
+        return makeAssistantText(activeModel, "", 30_000);
       },
     );
 
-    for (let r = 1; r <= 4; r++) {
-      expect(await hDefault.addToolRound(r, 175_000)).toBeUndefined();
-    }
-    expect(defaultCalls).toEqual([]);
-
-    const hit200k = await hDefault.addToolRound(5, 202_000);
-    expect(defaultCalls).toEqual(["remote-v2"]);
-    expect(hit200k?.entries?.[0]?.details?.trigger).toBe("threshold-200k");
-
-    // Verify minEvictableTokens blocks futile SelfCompact probes when newly evictable delta is too small
-    const deltaCalls: string[] = [];
-    const hDelta = buildHarness(
-      OPENAI_MODEL,
-      { thresholdTokens: 200_000, minProbeTokens: 150_000, minEvictableTokens: 50_000, selfCheckEnabled: true },
-      async () => {
-        deltaCalls.push("probe");
-        return { message: makeAssistantText(OPENAI_MODEL, "C1: Y -- ok\nC2: Y -- ok\nC3: Y -- ok\nN1: N -- ok", 160_000) };
-      },
-    );
-    for (let r = 1; r <= 4; r++) {
-      expect(await hDelta.addToolRound(r, 160_000)).toBeUndefined();
-    }
-    expect(deltaCalls).toEqual([]);
-  });
-
-  it("handles 3-cliff mixed-backend chaining (Remote V2 -> warm-prefix -> Remote V2) and exact 150K/60K default gates", async () => {
-    const sm = SessionManager.inMemory("/workspace");
-    sm.appendMessage({ role: "system", content: "System instructions", timestamp: 1 } as any);
-    sm.appendMessage({ role: "user", content: [{ type: "text", text: "Cliff 1 evicted " + "A".repeat(1200) }], timestamp: 2 });
-    const k1 = sm.appendMessage({ role: "user", content: [{ type: "text", text: "Kept 1 " + "B".repeat(1200) }], timestamp: 3 });
-    const p1 = buildCompactionPlan(sm.getBranch(), { keepRecentTokens: 200 })!;
-    const v2_1: RemoteV2Details = {
-      kind: "openai-remote-v2",
-      marker: "[OpenAI Remote V2 encrypted compaction cmp_1]",
-      model: OPENAI_MODEL.id,
-      id: "cmp_1",
-      encryptedContent: "BLOB_1",
-      trigger: "threshold-200k",
-    };
-    sm.appendCompaction(v2_1.marker, k1, p1.tokensBefore, v2_1, true);
-
-    // Cliff 2 falls back to warm-prefix summary -> previousV2 at Cliff 3 MUST be undefined (not stale BLOB_1!)
-    const k2 = sm.appendMessage({ role: "user", content: [{ type: "text", text: "Kept 2 " + "C".repeat(1200) }], timestamp: 4 });
-    const p2 = buildCompactionPlan(sm.getBranch(), { keepRecentTokens: 200 })!;
-    expect(p2.previousV2?.encryptedContent).toBe("BLOB_1");
-    sm.appendCompaction("WARM_SUMMARY_AT_CLIFF_2", k2, p2.tokensBefore, { kind: "warm-prefix-summary", model: OPENAI_MODEL.id, trigger: "threshold-200k" }, true);
-
-    const k3 = sm.appendMessage({ role: "user", content: [{ type: "text", text: "Kept 3 " + "D".repeat(1200) }], timestamp: 5 });
-    const p3 = buildCompactionPlan(sm.getBranch(), { keepRecentTokens: 200 })!;
-    expect(p3.previousV2).toBeUndefined();
-    expect(JSON.stringify(p3.prefixMessages).includes("WARM_SUMMARY_AT_CLIFF_2")).toBe(true);
-    expect(JSON.stringify(p3.prefixMessages).includes("cmp_1")).toBe(false);
-
-    // Cliff 3 returns to Remote V2 -> Cliff 4 chains BLOB_3 cleanly and evictedTokens counts only boundaryStart..prefixEndIdx
-    const v2_3: RemoteV2Details = {
-      kind: "openai-remote-v2",
-      marker: "[OpenAI Remote V2 encrypted compaction cmp_3]",
-      model: OPENAI_MODEL.id,
-      id: "cmp_3",
-      encryptedContent: "BLOB_3",
-      trigger: "threshold-200k",
-    };
-    sm.appendCompaction(v2_3.marker, k3, p3.tokensBefore, v2_3, true);
-    sm.appendMessage({ role: "user", content: [{ type: "text", text: "Final kept " + "E".repeat(1200) }], timestamp: 6 });
-    const p4 = buildCompactionPlan(sm.getBranch(), { keepRecentTokens: 200 })!;
-    expect(p4.previousV2?.encryptedContent).toBe("BLOB_3");
-    expect(p4.evictedTokens).toBeGreaterThan(250);
-    expect(p4.evictedTokens).toBeLessThan(600);
-
-    // Verify exact default SelfCompact thresholds when opted in (minProbeTokens = 150,000; minEvictableTokens = 60,000)
-    const probeEvents: number[] = [];
-    const hOptIn = buildHarness(
-      OPENAI_MODEL,
-      { selfCheckEnabled: true },
-      async () => {
-        probeEvents.push(1);
-        return { message: makeAssistantText(OPENAI_MODEL, "C1: N -- hold\nC2: Y -- ok\nC3: Y -- ok\nN1: N -- ok", 160_000) };
-      },
-    );
-    // 3 small rounds at 160K reported liveTokens: liveTokens >= 150K passes, but evictedTokens < 60K blocks probing!
-    await hOptIn.addToolRound(1, 160_000);
-    await hOptIn.addToolRound(2, 160_000);
-    await hOptIn.addToolRound(3, 160_000);
-    expect(probeEvents.length).toBe(0);
-
-    // Add >60,000 newly evictable tokens (~250,000 chars) + kept tail, first below 150K (149,999 -> blocked), then at 150,000 -> probes!
-    hOptIn.sm.appendMessage({
-      role: "user",
-      content: [{ type: "text", text: "HUGE_EVICTABLE_" + "X".repeat(250_000) }],
-      timestamp: 100,
+    h.setSettings({
+      compaction: { enabled: true, reserveTokens: 16_384, keepRecentTokens: 200 },
     });
-    await hOptIn.addToolRound(4, 149_999);
-    expect(probeEvents.length).toBe(0);
-    await hOptIn.addToolRound(5, 150_000);
-    expect(probeEvents.length).toBe(1);
+
+    await h.runTurn("Turn 1 " + "C".repeat(1200), "/opt/skills/cluster-ops/SKILL.md", 15_000);
+    await h.runTurn("Turn 2 " + "D".repeat(1200), null, 22_000);
+    await h.runTurn("Turn 3 " + "E".repeat(600), null, 30_000);
+
+    const branch1 = h.sm.getBranch();
+    const sbc1 = await h.handlers.get("session_before_compact")!(
+      {
+        type: "session_before_compact",
+        preparation: { firstKeptEntryId: branch1[1]!.id, tokensBefore: 30_000, settings: { enabled: true, reserveTokens: 16_384, keepRecentTokens: 5_000 } },
+        branchEntries: branch1,
+        reason: "manual",
+        willRetry: false,
+        signal: new AbortController().signal,
+      },
+      h.ctx,
+    );
+    expect(sbc1?.compaction?.details?.kind).toBe("openai-remote-v2");
+    h.sm.appendCompaction(
+      sbc1.compaction.summary,
+      sbc1.compaction.firstKeptEntryId,
+      sbc1.compaction.tokensBefore,
+      sbc1.compaction.details,
+      true,
+      sbc1.compaction.usage,
+    );
+
+    const cancelRepeat = await h.handlers.get("session_before_compact")!(
+      {
+        type: "session_before_compact",
+        preparation: { firstKeptEntryId: branch1[1]!.id, tokensBefore: 10_000, settings: { enabled: true, reserveTokens: 16_384, keepRecentTokens: 200 } },
+        branchEntries: h.sm.getBranch(),
+        reason: "manual",
+        willRetry: false,
+        signal: new AbortController().signal,
+      },
+      h.ctx,
+    );
+    expect(cancelRepeat).toEqual({ cancel: true });
+
+    await h.runTurn("Turn 4 " + "F".repeat(1200), null, 32_000);
+    const sbc2 = await h.handlers.get("session_before_compact")!(
+      {
+        type: "session_before_compact",
+        preparation: { firstKeptEntryId: branch1[1]!.id, tokensBefore: 32_000, settings: { enabled: true, reserveTokens: 16_384, keepRecentTokens: 200 } },
+        branchEntries: h.sm.getBranch(),
+        reason: "manual",
+        willRetry: false,
+        signal: new AbortController().signal,
+      },
+      h.ctx,
+    );
+    expect(sbc2?.compaction?.details?.kind).toBe("openai-remote-v2");
+    h.sm.appendCompaction(
+      sbc2.compaction.summary,
+      sbc2.compaction.firstKeptEntryId,
+      sbc2.compaction.tokensBefore,
+      sbc2.compaction.details,
+      true,
+      sbc2.compaction.usage,
+    );
+    const reqAfter2 = h.buildProviderRequest();
+    expect(reqAfter2.input.filter((x: any) => JSON.stringify(x).includes(SUFFIX_OPEN_TAG)).length).toBe(1);
+    expect(reqAfter2.input.filter((x: any) => JSON.stringify(x).includes(SUFFIX_CLOSE_TAG)).length).toBe(1);
+
+    await h.runTurn("Turn 5 " + "G".repeat(1200), null, 34_000);
+    const sbcCustom = await h.handlers.get("session_before_compact")!(
+      {
+        type: "session_before_compact",
+        preparation: { firstKeptEntryId: branch1[1]!.id, tokensBefore: 34_000, settings: { enabled: true, reserveTokens: 16_384, keepRecentTokens: 200 } },
+        branchEntries: h.sm.getBranch(),
+        customInstructions: "Focus strictly on deployment ports",
+        reason: "manual",
+        willRetry: false,
+        signal: new AbortController().signal,
+      },
+      h.ctx,
+    );
+    expect(sbcCustom?.compaction?.details?.kind).toBe("warm-prefix-summary");
+    expect(seenPrompts.some((p) => p.includes("Additional focus: Focus strictly on deployment ports"))).toBe(true);
+
+    h.setSettings({
+      compaction: { enabled: true, reserveTokens: 16_384, keepRecentTokens: 0 },
+    });
+    await h.runTurn("Turn 6 " + "H".repeat(800), null, 35_000);
+    const sbcZero = await h.handlers.get("session_before_compact")!(
+      {
+        type: "session_before_compact",
+        preparation: { firstKeptEntryId: branch1[1]!.id, tokensBefore: 35_000, settings: { enabled: true, reserveTokens: 16_384, keepRecentTokens: 0 } },
+        branchEntries: h.sm.getBranch(),
+        reason: "manual",
+        willRetry: false,
+        signal: new AbortController().signal,
+      },
+      h.ctx,
+    );
+    expect(sbcZero?.compaction?.firstKeptEntryId).toBeNull();
+    const zeroCmpId = h.sm.appendCompaction(
+      sbcZero.compaction.summary,
+      sbcZero.compaction.firstKeptEntryId,
+      sbcZero.compaction.tokensBefore,
+      sbcZero.compaction.details,
+      true,
+      sbcZero.compaction.usage,
+    );
+    expect((h.sm.getEntry(zeroCmpId) as any).firstKeptEntryId).toBe(zeroCmpId);
+    const reqZero = h.buildProviderRequest();
+    expect(reqZero.input.filter((x: any) => JSON.stringify(x).includes(SUFFIX_OPEN_TAG)).length).toBe(0);
+    expect(reqZero.input.filter((x: any) => JSON.stringify(x).includes(SUFFIX_CLOSE_TAG)).length).toBe(0);
   });
 });
