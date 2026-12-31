@@ -110,7 +110,7 @@ describe("resolveCompactionBudgets (configurable thresholdTokens & keepRecentTok
     try {
       const def = resolveCompactionBudgets({}, {}, OPENAI_MODEL);
       expect(def.thresholdTokens).toBe(DEFAULT_THRESHOLD_TOKENS);
-      expect(def.keepRecentTokens).toBe(20_000);
+      expect(def.keepRecentTokens).toBe(8_000);
 
       const fromCompactionModelOverride = resolveCompactionBudgets(
         {},

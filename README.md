@@ -3,7 +3,7 @@
 Deterministic threshold session compaction extension for Pi 1.10.0 (`@earendil-works/pi-coding-agent`) designed for long-horizon coding sessions:
 
 1. **Configurable Threshold & Kept-Suffix Budgets**:
-   - Compacts deterministically once live context tokens reach `thresholdTokens` (default `200000`, clamped to `model.contextWindow - reserveTokens` when `model.contextWindow > reserveTokens`) while keeping `keepRecentTokens` (default `20000`, or `0` to disable kept suffix) of recent conversation verbatim.
+   - Compacts deterministically once live context tokens reach `thresholdTokens` (default `250000`, clamped to `model.contextWindow - reserveTokens` when `model.contextWindow > reserveTokens`) while keeping `keepRecentTokens` (default `8000`, or `0` to disable kept suffix) of recent conversation verbatim.
    - Zero mid-turn cut-point heuristics and zero proactive background probing so prefix KV caches remain intact across the entire working window.
 2. **Full-Window OpenAI Remote V2 + Tagged Verbatim Suffix**:
    - **OpenAI Responses (`openai-responses`, `openai-codex-responses`)**: Compresses the full active window `[0..T)` via `compaction_trigger` into an encrypted `type: "compaction"` state block (`99%+` warm KV-cache hit) and dynamically brackets the retained recent `keepRecentTokens` verbatim in `<suffix_in_previous_context> ... </suffix_in_previous_context>` at request projection time without writing tag entries into the session tree.
@@ -25,22 +25,22 @@ Or add `"https://github.com/Yikai-Liao/pi-self-compact"` to `packages` in `~/.pi
 
 Both `thresholdTokens` and `keepRecentTokens` can be configured via programmatic options, environment variables, or `~/.pi/agent/settings.json` / `.pi/settings.json` (reloaded live on `/reload`). Resolution precedence:
 
-`options` > environment variables > `"pi-self-compact".modelOverrides["<provider>/<model>"]` > `"pi-self-compact"` > `"compaction".modelOverrides["<provider>/<model>"]` > `"compaction"` > defaults (`200000` / `20000`).
+`options` > environment variables > `"pi-self-compact".modelOverrides["<provider>/<model>"]` > `"pi-self-compact"` > `"compaction".modelOverrides["<provider>/<model>"]` > `"compaction"` > defaults (`250000` / `8000`).
 
 ```json
 {
   "compaction": {
     "enabled": true,
-    "thresholdTokens": 200000,
-    "keepRecentTokens": 20000
+    "thresholdTokens": 250000,
+    "keepRecentTokens": 8000
   },
   "pi-self-compact": {
-    "thresholdTokens": 200000,
-    "keepRecentTokens": 20000,
+    "thresholdTokens": 250000,
+    "keepRecentTokens": 8000,
     "modelOverrides": {
       "openai/gpt-6.2-sol": {
-        "thresholdTokens": 200000,
-        "keepRecentTokens": 20000
+        "thresholdTokens": 250000,
+        "keepRecentTokens": 8000
       }
     }
   }
@@ -49,8 +49,8 @@ Both `thresholdTokens` and `keepRecentTokens` can be configured via programmatic
 
 | Environment Variable | Default | Description |
 | --- | --- | --- |
-| `PI_COMPACT_THRESHOLD_TOKENS` | `200000` | Strict positive integer token ceiling before deterministic threshold compaction fires |
-| `PI_COMPACT_KEEP_RECENT_TOKENS` | `20000` | Strict non-negative integer verbatim recent suffix token budget (`0` disables kept suffix) |
+| `PI_COMPACT_THRESHOLD_TOKENS` | `250000` | Strict positive integer token ceiling before deterministic threshold compaction fires |
+| `PI_COMPACT_KEEP_RECENT_TOKENS` | `8000` | Strict non-negative integer verbatim recent suffix token budget (`0` disables kept suffix) |
 
 ## License
 

@@ -3,7 +3,7 @@
  *
  * 1. Configurable threshold & kept-suffix budgets via options, environment variables,
  *    settings.json ("pi-self-compact" and "compaction"), and per-model overrides
- *    (defaults: 200,000 threshold tokens and 20,000 kept recent tokens).
+ *    (defaults: 250,000 threshold tokens and 8,000 kept recent tokens).
  * 2. OpenAI Responses (openai-responses / openai-codex-responses): full-window Remote V2
  *    encrypted compaction (0..T -> type:"compaction") paired with the verbatim recent
  *    suffix dynamically bracketed in <suffix_in_previous_context>...</suffix_in_previous_context>
@@ -41,7 +41,7 @@ import {
   type SlashCommandInfo,
 } from "@earendil-works/pi-coding-agent";
 
-export const DEFAULT_THRESHOLD_TOKENS = 200_000;
+export const DEFAULT_THRESHOLD_TOKENS = 250_000;
 export const SUFFIX_OPEN_TAG = "<suffix_in_previous_context>";
 export const SUFFIX_CLOSE_TAG = "</suffix_in_previous_context>";
 
@@ -172,7 +172,7 @@ export function resolveCompactionBudgets(
     parseIntBound(ext?.keepRecentTokens, 0) ??
     parseIntBound(compOverride?.keepRecentTokens, 0) ??
     parseIntBound(comp?.keepRecentTokens, 0) ??
-    DEFAULT_COMPACTION_SETTINGS.keepRecentTokens;
+    8_000;
 
   return { thresholdTokens, keepRecentTokens };
 }
