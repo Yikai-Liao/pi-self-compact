@@ -1,7 +1,7 @@
 {
   "name": "pi-self-compact",
-  "version": "0.3.0",
-  "description": "Configurable full-window OpenAI Remote V2 encrypted compaction with tagged verbatim suffix, closed-set 4-label skill state ledger, and warm-prefix fallback for Pi 1.10.0",
+  "version": "0.4.0",
+  "description": "Pi session compaction with OpenAI Remote V2, tagged verbatim suffix, warm-prefix fallback and an opt-in skill ledger",
   "type": "module",
   "license": "MIT",
   "keywords": [

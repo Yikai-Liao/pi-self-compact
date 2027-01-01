@@ -101,7 +101,7 @@ function makeSkillCmd(name: string, path: string, baseDir?: string): SlashComman
 }
 
 describe("resolveCompactionBudgets (configurable thresholdTokens & keepRecentTokens)", () => {
-  it("resolves defaults (200K / 20K), compaction & pi-self-compact sections, modelOverrides, strict integer env vars, and keepRecentTokens=0", () => {
+  it("resolves defaults (250K / 8K), compaction & pi-self-compact sections, modelOverrides, strict integer env vars, and keepRecentTokens=0", () => {
     const savedThresh = process.env.PI_COMPACT_THRESHOLD_TOKENS;
     const savedKeep = process.env.PI_COMPACT_KEEP_RECENT_TOKENS;
     delete process.env.PI_COMPACT_THRESHOLD_TOKENS;
@@ -111,6 +111,8 @@ describe("resolveCompactionBudgets (configurable thresholdTokens & keepRecentTok
       const def = resolveCompactionBudgets({}, {}, OPENAI_MODEL);
       expect(def.thresholdTokens).toBe(DEFAULT_THRESHOLD_TOKENS);
       expect(def.keepRecentTokens).toBe(8_000);
+      expect(def.reserveTokens).toBe(16_384);
+      expect(def.skillLedger).toBe(false);
 
       const fromCompactionModelOverride = resolveCompactionBudgets(
         {},
@@ -161,6 +163,23 @@ describe("resolveCompactionBudgets (configurable thresholdTokens & keepRecentTok
       if (savedKeep === undefined) delete process.env.PI_COMPACT_KEEP_RECENT_TOKENS;
       else process.env.PI_COMPACT_KEEP_RECENT_TOKENS = savedKeep;
     }
+  });
+});
+
+describe("native reserves and opt-in", () => {
+  it("matches Pi's exact model key, supports zero, and rejects invalid native settings", () => {
+    const model = { provider: "proxy", id: "vendor/model" };
+    const settings = {
+      compaction: { reserveTokens: 123, modelOverrides: { "proxy/vendor/model": { reserveTokens: 0 } } },
+      "pi-self-compact": { skillLedger: true, modelOverrides: { "proxy/vendor/model": { skillLedger: false } } },
+    };
+    expect(resolveCompactionBudgets({}, settings, model)).toMatchObject({ reserveTokens: 0, skillLedger: false });
+    expect(resolveCompactionBudgets({}, settings, { ...model, provider: "PROXY" }))
+      .toMatchObject({ reserveTokens: 123, skillLedger: true });
+    expect(resolveCompactionBudgets({ skillLedger: true }, settings, model).skillLedger).toBe(true);
+    expect(resolveCompactionBudgets({}, { "pi-self-compact": { skillLedger: "true" } }).skillLedger).toBe(false);
+    settings.compaction.modelOverrides["proxy/vendor/model"].reserveTokens = -1;
+    expect(() => resolveCompactionBudgets({}, settings, model)).toThrow(/reserveTokens/);
   });
 });
 
@@ -215,7 +234,8 @@ describe("closed-set skill detection & 4-label triage parser", () => {
       toolName: "codemode",
       content: [{ type: "text", text: "ok" }],
       nestedCalls: {
-        calls: [{ name: "read", arguments: { path: "/opt/skills/pdf-latex/references/guide.md" } }],
+        calls: [{ id: "nested", name: "read", status: "ok", arguments: { path: "/opt/skills/pdf-latex/references/guide.md" } }],
+        complete: true,
       },
       isError: false,
       timestamp: 4,
@@ -227,7 +247,7 @@ describe("closed-set skill detection & 4-label triage parser", () => {
       { name: "cluster-ops", status: "ON_DEMAND", note: "deploy after tests" },
     ];
     const detected = collectCandidateSkills(proj.entries, prior, SKILLS);
-    expect(detected).toEqual(["cluster-ops", "software-design-philosophy", "pdf-latex", "top-single"]);
+    expect(detected).toEqual(["cluster-ops", "software-design-philosophy", "pdf-latex"]);
     expect(detected.includes("other-single")).toBe(false);
     expect(detected.includes("untouched-skill")).toBe(false);
     expect(detected.includes("removed-after-reload")).toBe(false);
@@ -245,6 +265,51 @@ describe("closed-set skill detection & 4-label triage parser", () => {
       timestamp: 10,
     });
     expect(collectCandidateSkills(buildSessionProjection(smEmbedded.getBranch()).entries, [], SKILLS)).toEqual([]);
+  });
+
+  it("uses only explicit invocations and successful reads, not a shared package root, tool output or stale state", () => {
+    const sm = SessionManager.inMemory("/workspace");
+    const names = ["alpha", "beta", "gamma", "delta", "failed", "missing", "noise", "retired"];
+    const skills = names.map((n) => makeSkillCmd(n, `/workspace/skills/${n}/SKILL.md`, "/workspace"));
+    sm.appendMessage({ role: "user", content: "/skill:gamma please inspect /workspace/skills/noise/SKILL.md", timestamp: 1 });
+    sm.appendMessage({ role: "user", content: '<skill name="noise" location="/workspace/skills/alpha/SKILL.md">\nwrong path\n</skill>', timestamp: 2 });
+    sm.appendMessage({
+      ...makeAssistantText(OPENAI_MODEL, ""), stopReason: "toolUse",
+      content: [
+        ...["alpha", "failed", "missing"].map((id) => ({
+          type: "toolCall" as const, id, name: "read", arguments: { path: `skills/${id}/SKILL.md` },
+        })),
+        { type: "toolCall", id: "cm", name: "codemode", arguments: { code: 't.skill("noise")' } },
+      ],
+    });
+    for (const id of ["failed", "alpha", "wrong-id"]) {
+      sm.appendMessage({
+        role: "toolResult", toolCallId: id, toolName: "read", isError: id === "failed", timestamp: 4,
+        content: [{ type: "text", text: '/skill:noise /workspace/skills/noise/SKILL.md' }],
+      });
+    }
+    sm.appendMessage({
+      role: "toolResult", toolCallId: "cm", toolName: "codemode", isError: false, timestamp: 5,
+      content: [{ type: "text", text: '<skill name="noise" location="/workspace/skills/noise/SKILL.md">\nbody\n</skill>' }],
+      nestedCalls: {
+        complete: false,
+        calls: [
+          { id: "a", status: "ok", name: "read", arguments: { path: "/workspace/skills/beta/SKILL.md" } },
+          { id: "b", status: "error", name: "read", arguments: { path: "/workspace/skills/failed/SKILL.md" } },
+          { id: "c", status: "unfinished", name: "read", arguments: { path: "/workspace/skills/missing/SKILL.md" } },
+          { id: "d", status: "ok", name: "read", arguments: { path: "/workspace/skills/noise/SKILL.md.bak" } },
+          { id: "e", status: "ok", name: "read", arguments: { path: "/workspace/README.md" } },
+          { id: "f", status: "ok", name: "edit", arguments: { path: "/workspace/skills/noise/SKILL.md" } },
+        ],
+      },
+    });
+    const prior: SkillLedgerItem[] = [
+      { name: "retired", status: "COMPLETED", note: "done" },
+      { name: "noise", status: "IRRELEVANT", note: "unrelated" },
+      { name: "delta", status: "ACTIVE", note: "ongoing" },
+    ];
+    expect(collectCandidateSkills(buildSessionProjection(sm.getBranch()).entries, prior, skills, "/workspace"))
+      .toEqual(["delta", "gamma", "alpha", "beta"]);
   });
 
   it("parses 4-label triage, strips <think>, rejects hallucinated skills, and preserves ON_DEMAND across partial or malformed responses", () => {
@@ -386,8 +451,29 @@ describe("buildCompactionPlan, bracketContextSuffixMessages, injectRemoteV2Blob 
       { type: "compaction", encrypted_content: "gAAAAAB_BLOB_1" },
       { role: "user", content: [{ type: "input_text", text: ledger }] },
       { role: "user", content: [{ type: "input_text", text: SUFFIX_OPEN_TAG }] },
+      { type: "configuration_update", reasoning: { effort: "high" } },
       { role: "user", content: [{ type: "input_text", text: SUFFIX_CLOSE_TAG }] },
     ]);
+  });
+
+  it("preserves current and historical effort across marker replacement, even without a suffix", () => {
+    const v2: RemoteV2Details = {
+      kind: "openai-remote-v2", provider: OPENAI_MODEL.provider, api: OPENAI_MODEL.api,
+      model: OPENAI_MODEL.id, marker: "[cmp_test]",
+      encryptedContent: "blob", trigger: "threshold", hasTaggedSuffix: false,
+    };
+    const marker = { role: "user", content: v2.marker };
+    const blob = { type: "compaction", encrypted_content: "blob" };
+    const high = { type: "configuration_update", reasoning: { effort: "high" } };
+    const medium = { type: "configuration_update", reasoning: { effort: "medium" } };
+    const reply = { role: "assistant", content: "earlier reply" };
+    const open = { role: "user", content: SUFFIX_OPEN_TAG };
+    for (const tail of [[high], [medium, reply, high], [medium, open, reply, high]]) {
+      const input = [marker, ...tail];
+      const result = injectRemoteV2Blob({ input, model: v2.model }, { ...v2, hasTaggedSuffix: tail.includes(open) });
+      expect(result?.input).toEqual([blob, ...tail]);
+      expect(input[0]).toBe(marker);
+    }
   });
 
   it("strictly isolates Remote V2 encrypted state across providers, APIs, and legacy missing-provider entries", () => {
@@ -443,6 +529,7 @@ describe("createSelfCompactExtension (multi-cliff ON_DEMAND persistence, /reload
       compaction: { enabled: true, keepRecentTokens: 150, reserveTokens: 16_384 },
     };
     let skillsList = [...initialSkills];
+    let registryReads = 0;
 
     const ext = createSelfCompactExtension(options);
     const pi: any = {
@@ -451,7 +538,7 @@ describe("createSelfCompactExtension (multi-cliff ON_DEMAND persistence, /reload
         return () => {};
       },
       getSettings: () => settingsObj,
-      getCommands: () => skillsList,
+      getCommands: () => { registryReads++; return skillsList; },
       appendUsage: (rec: any) => {
         usageRecords.push(rec);
         sm.appendUsage(rec.kind, rec.provider, rec.model, rec.usage, rec.note);
@@ -568,6 +655,7 @@ describe("createSelfCompactExtension (multi-cliff ON_DEMAND persistence, /reload
       handlers,
       ctx,
       usageRecords,
+      get registryReads() { return registryReads; },
       runTurn,
       buildProviderRequest,
       setSettings: (next: any) => {
@@ -582,9 +670,108 @@ describe("createSelfCompactExtension (multi-cliff ON_DEMAND persistence, /reload
     };
   }
 
+  it("replays existing ledgers but creates no new ledger or triage by default, even for a successful read", async () => {
+    const path = "/opt/skills/real/SKILL.md";
+    const skills: SkillLedgerItem[] = [{ name: "real", status: "ACTIVE", note: "old instructions" }];
+    const old = {
+      kind: "openai-remote-v2", marker: "[old v2]", provider: OPENAI_MODEL.provider,
+      api: OPENAI_MODEL.api, model: OPENAI_MODEL.id, encryptedContent: "OLD_BLOB", trigger: "manual",
+      hasTaggedSuffix: false, skillLedger: formatSkillLedger(skills), skills,
+    };
+    const requests: any[] = [];
+    const h = buildHarness(OPENAI_MODEL, { thresholdTokens: 50_000, keepRecentTokens: 150 }, [makeSkillCmd("real", path)], async (_, opts) => {
+      requests.push(opts.onPayload({ model: OPENAI_MODEL.id, input: [{ role: "user", content: old.marker }] }));
+      opts.onProviderStreamEvent({ type: "response.output_item.done", item: { type: "compaction", encrypted_content: "NEW_BLOB" } });
+      return makeAssistantText(OPENAI_MODEL, "");
+    });
+    h.sm.appendCompaction(`${old.marker}\n\n${old.skillLedger}`, null, 60_000, old, true);
+    expect(JSON.stringify(h.buildProviderRequest())).toContain("old instructions");
+    await h.runTurn("Earlier work " + "U".repeat(2000), null, 35_000);
+    const hit = await h.runTurn("/skill:real inspect", path, 55_000);
+    expect(h.registryReads).toBe(0);
+    expect(h.usageRecords).toEqual([]);
+    expect(requests).toHaveLength(1);
+    expect(requests[0].input).toEqual([{ type: "compaction", encrypted_content: "OLD_BLOB" }, { type: "compaction_trigger" }]);
+    expect(hit.entries[0].details).not.toHaveProperty("skills");
+    expect(hit.entries[0].details).not.toHaveProperty("skillLedger");
+    expect(hit.entries[0].summary).not.toContain("skill_ledger");
+    const next = JSON.stringify(h.buildProviderRequest());
+    expect(next).toContain("NEW_BLOB");
+    expect(next).not.toContain("skill_ledger");
+  });
+
+  it("uses the model reserve at turn_end, keeps prior drafts in order and skips an existing compaction", async () => {
+    const model = { ...OPENAI_MODEL, contextWindow: 272_000 };
+    const calls: any[] = [];
+    const h = buildHarness(model, { thresholdTokens: 272_000, keepRecentTokens: 0 }, [], async (messages, opts) => {
+      calls.push(messages);
+      opts.onProviderStreamEvent({ type: "response.output_item.done", item: { type: "compaction", encrypted_content: "BLOB" } });
+      return makeAssistantText(model, "");
+    });
+    h.setSettings({ compaction: { reserveTokens: 2000, modelOverrides: { "openai/gpt-6.2-sol": { reserveTokens: 16_384 } } } });
+    expect(await h.runTurn("user text", null, 255_615)).toBeUndefined();
+    h.ctx.getContextUsage = () => ({ tokens: 255_616 });
+    const prior = [
+      { type: "custom", customType: "one", data: {} },
+      { type: "custom_message", customType: "two", content: "preview text", display: false },
+    ];
+    const preview = SessionManager.inMemory("/workspace", undefined, [h.sm.getHeader()!, ...h.sm.getBranch()]);
+    preview.appendCustomMessageEntry("two", "preview text", false);
+    const projection = buildSessionProjection(preview.getBranch());
+    const event = {
+      outcome: "completed", entries: prior, continue: true, messageEntryId: h.sm.getLeafId(),
+      context: { contextEntries: projection.entries, contextMessages: projection.messages },
+    };
+    const turn = h.handlers.get("turn_end")!;
+    const result = await turn(event, h.ctx);
+    expect(result.entries.slice(0, 2)).toEqual(prior);
+    expect(result).not.toHaveProperty("continue");
+    expect(result.entries[2].type).toBe("compaction");
+    expect(result.entries[2].details.metrics).toEqual({
+      hook: "turn_end", thresholdTokens: 272_000, effectiveThresholdTokens: 255_616,
+      reserveTokens: 16_384, keepRecentTokens: 0, keptTokensEstimate: 0, elapsedMs: expect.any(Number),
+    });
+    expect(JSON.stringify(calls[0])).toContain("preview text");
+    expect(await turn({ ...event, entries: result.entries }, h.ctx)).toBeUndefined();
+    h.sm.appendCompaction("already compacted", null, 255_616);
+    expect(await turn(event, h.ctx)).toBeUndefined();
+    expect(calls).toHaveLength(1);
+    expect(prior).toHaveLength(2);
+  });
+
+  it("falls back once when the proxy rejects V2, without classification, extra usage or error text in metrics", async () => {
+    const calls: string[] = [];
+    const h = buildHarness(OPENAI_MODEL, { thresholdTokens: 100, keepRecentTokens: 0 }, [], async (_, opts) => {
+      calls.push(opts.toolChoice ?? "v2");
+      if (!opts.toolChoice) throw new Error("private proxy diagnostic");
+      return makeAssistantText(OPENAI_MODEL, "saved checkpoint");
+    });
+    const result = await h.runTurn("private message", null, 120);
+    expect(calls).toEqual(["v2", "none"]);
+    expect(h.usageRecords).toEqual([]);
+    expect(result.entries[0].summary).toBe("saved checkpoint");
+    expect(result.entries[0].details.kind).toBe("warm-prefix-summary");
+    expect(JSON.stringify(result.entries[0].details)).not.toContain("private");
+  });
+
+  it("records the actual zero-tail overflow retry and captured native reserve on fallback", async () => {
+    const h = buildHarness(ANTIGRAVITY_MODEL, { keepRecentTokens: 8_000 }, [], async () => makeAssistantText(ANTIGRAVITY_MODEL, "checkpoint"));
+    await h.runTurn("short", null, 10_000);
+    const result = await h.handlers.get("session_before_compact")!({
+      preparation: { tokensBefore: 400_001, settings: { reserveTokens: 30_000 } },
+      branchEntries: h.sm.getBranch(), reason: "overflow", signal: new AbortController().signal,
+    }, h.ctx);
+    expect(result.compaction.details).toMatchObject({
+      kind: "warm-prefix-summary", trigger: "overflow",
+      metrics: { hook: "session_before_compact", reserveTokens: 30_000, keepRecentTokens: 0, keptTokensEstimate: 0 },
+    });
+    expect(result.compaction.summary).toBe("checkpoint");
+    expect(h.registryReads).toBe(0);
+  });
+
   it("skips skill triage (0 extra calls) when no skills were touched, honors compaction.thresholdTokens, and does NOT inflate reported tokens", async () => {
     const calls: string[] = [];
-    const h = buildHarness(OPENAI_MODEL, {}, [
+    const h = buildHarness(OPENAI_MODEL, { skillLedger: true }, [
       makeSkillCmd("cluster-ops", "/opt/skills/cluster-ops/SKILL.md"),
     ], async (_messages, opts) => {
       calls.push(opts?.toolChoice === "none" ? "triage" : "remote-v2");
@@ -658,7 +845,7 @@ describe("createSelfCompactExtension (multi-cliff ON_DEMAND persistence, /reload
 
     h.setSettings({
       compaction: { enabled: true, reserveTokens: 16_384 },
-      "pi-self-compact": { thresholdTokens: 100_000, keepRecentTokens: 250 },
+      "pi-self-compact": { thresholdTokens: 100_000, keepRecentTokens: 250, skillLedger: true },
     });
 
     await h.runTurn(
@@ -675,6 +862,7 @@ describe("createSelfCompactExtension (multi-cliff ON_DEMAND persistence, /reload
     await h.runTurn("Run suite", "/workspace/tests/self-compact.test.ts", 108_000);
     expect(triagePrompts.length).toBe(2);
     expect(triagePrompts[1]).toContain("cluster-ops (previous: ON_DEMAND -- multi-node rollout after unit tests pass)");
+    expect(triagePrompts[1]).not.toContain("pdf-latex");
 
     const req2 = h.buildProviderRequest();
     expect(req2.input[1]).toEqual({ type: "compaction", encrypted_content: "gAAAAAB_C2" });
@@ -690,9 +878,10 @@ describe("createSelfCompactExtension (multi-cliff ON_DEMAND persistence, /reload
 
     h.setSkills([makeSkillCmd("software-design-philosophy", "/opt/skills/software-design-philosophy/SKILL.md")]);
     await h.runTurn("Post-reload work " + "P".repeat(1200), "/workspace/src/b.ts", 85_000);
-    await h.runTurn("Trigger Cliff 3", "/workspace/src/c.ts", 106_000);
+    await h.runTurn("Trigger Cliff 3", "/opt/skills/software-design-philosophy/SKILL.md", 106_000);
     expect(triagePrompts.length).toBe(3);
     expect(triagePrompts[2]).toContain("software-design-philosophy");
+    expect(triagePrompts[2]).not.toContain("previous: COMPLETED");
     expect(triagePrompts[2]).not.toContain("cluster-ops");
   });
 
@@ -803,6 +992,10 @@ describe("createSelfCompactExtension (multi-cliff ON_DEMAND persistence, /reload
       h.ctx,
     );
     expect(sbcCustom?.compaction?.details?.kind).toBe("warm-prefix-summary");
+    expect(sbcCustom.compaction.details.metrics).toMatchObject({ hook: "session_before_compact", keepRecentTokens: 200 });
+    expect(sbcCustom.compaction.details).not.toHaveProperty("skills");
+    expect(seenPrompts).toHaveLength(1);
+    expect(h.registryReads).toBe(0);
     expect(seenPrompts.some((p) => p.includes("Additional focus: Focus strictly on deployment ports"))).toBe(true);
 
     h.setSettings({

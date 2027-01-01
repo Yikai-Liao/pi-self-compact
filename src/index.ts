@@ -1,5 +1,5 @@
 /**
- * Deterministic threshold session compaction extension for Pi 1.10.0.
+ * Deterministic threshold session compaction extension for Pi.
  *
  * 1. Configurable threshold & kept-suffix budgets via options, environment variables,
  *    settings.json ("pi-self-compact" and "compaction"), and per-model overrides
@@ -10,15 +10,12 @@
  *    at request projection time (zero session-tree custom_message or context_edit pollution).
  *    Manual /compact <customInstructions>, non-OpenAI providers, and proxies without
  *    compaction_trigger use warm-prefix checkpoint summarization on the evicted prefix [0..cut).
- * 3. Closed-set 4-label skill state ledger: queries Pi's live skill registry (pi.getCommands()),
- *    mechanically detects touched skills unified with prior compaction skill state, runs a
- *    warm-cache 4-label classification (ACTIVE | ON_DEMAND | COMPLETED | IRRELEVANT) when
- *    non-empty, and preserves ON_DEMAND / tracked skills across multi-round compactions
- *    without snapshotting SKILL.md bodies or conflicting with Pi's /reload mechanism.
+ * 3. Optional skill ledger: classify only live skills with explicit evidence or ongoing state.
  */
 import { realpathSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname } from "node:path";
+import { basename, dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import {
   contentText,
@@ -31,9 +28,10 @@ import {
 import {
   buildSessionProjection,
   convertToLlm,
-  DEFAULT_COMPACTION_SETTINGS,
   estimateTokens,
   findCutPoint,
+  parseSkillBlock,
+  SettingsManager,
   type ExtensionAPI,
   type ExtensionContext,
   type ProjectedSessionEntry,
@@ -59,7 +57,18 @@ export interface ModelIdentity {
   id: string;
 }
 
+interface CompactionMetrics {
+  hook: "turn_end" | "session_before_compact";
+  thresholdTokens: number;
+  effectiveThresholdTokens: number;
+  reserveTokens: number;
+  keepRecentTokens: number;
+  keptTokensEstimate: number;
+  elapsedMs: number;
+}
+
 export interface RemoteV2Details {
+  metrics?: CompactionMetrics;
   kind: "openai-remote-v2";
   marker: string;
   provider: string;
@@ -74,6 +83,7 @@ export interface RemoteV2Details {
 }
 
 export interface WarmPrefixSummaryDetails {
+  metrics?: CompactionMetrics;
   kind: "warm-prefix-summary";
   provider: string;
   api: string;
@@ -87,11 +97,13 @@ export type SelfCompactDetails = RemoteV2Details | WarmPrefixSummaryDetails;
 export interface SelfCompactOptions {
   thresholdTokens?: number;
   keepRecentTokens?: number;
+  skillLedger?: boolean;
 }
 
 export interface CompactionPlan {
   firstKeptEntryId: string | null;
   hasKeptSuffix: boolean;
+  keptTokensEstimate: number;
   tokensBefore: number;
   fullMessages: Message[];
   evictedPrefixMessages: Message[];
@@ -106,12 +118,6 @@ interface CompactionOutcome {
   tokensBefore: number;
   usage?: Usage;
   details: SelfCompactDetails;
-}
-
-interface SkillNeedle {
-  text: string;
-  requireLeadingPathBoundary: boolean;
-  requireTrailingPathBoundary: boolean;
 }
 
 const VALID_SKILL_STATUSES = new Set<SkillStatus>(["ACTIVE", "ON_DEMAND", "COMPLETED", "IRRELEVANT"]);
@@ -148,7 +154,7 @@ export function resolveCompactionBudgets(
   options: SelfCompactOptions,
   rawSettings: unknown,
   model?: Pick<Model<Api>, "provider" | "id">,
-): { thresholdTokens: number; keepRecentTokens: number } {
+) {
   const root = (rawSettings && typeof rawSettings === "object" ? rawSettings : {}) as Record<string, any>;
   const ext = root["pi-self-compact"];
   const comp = root.compaction;
@@ -174,7 +180,10 @@ export function resolveCompactionBudgets(
     parseIntBound(comp?.keepRecentTokens, 0) ??
     8_000;
 
-  return { thresholdTokens, keepRecentTokens };
+  // Use Pi's exact model key, validation and defaults, without opening settings files.
+  const reserveTokens = SettingsManager.inMemory({ compaction: comp }).getCompactionReserveTokens(model);
+  const skillLedger = (options.skillLedger ?? extOverride?.skillLedger ?? ext?.skillLedger) === true;
+  return { thresholdTokens, keepRecentTokens, reserveTokens, skillLedger };
 }
 
 export function stripThinkBlocks(input: string): string {
@@ -311,6 +320,7 @@ export function bracketContextSuffixMessages(
 export function injectRemoteV2Blob(
   payload: unknown,
   v2: RemoteV2Details | undefined,
+  includeSkillLedger = true,
 ): Record<string, unknown> | undefined {
   if (!v2 || !payload || typeof payload !== "object") return undefined;
   const body = payload as Record<string, unknown>;
@@ -319,142 +329,126 @@ export function injectRemoteV2Blob(
   if (idx < 0) return undefined;
 
   const nextInput = [...body.input];
-  let dropCount = 1;
-  while ((nextInput[idx + dropCount] as { type?: string } | undefined)?.type === "configuration_update") {
-    dropCount += 1;
+  // Pi binds effort to retained replies and to the next request. Look past
+  // those updates for an existing tag, but never consume them with the marker.
+  let nextMessage = idx + 1;
+  while ((nextInput[nextMessage] as { type?: string } | undefined)?.type === "configuration_update") {
+    nextMessage += 1;
   }
-  const alreadyHasOpenTag = messageHasExactText(nextInput[idx + dropCount], SUFFIX_OPEN_TAG);
+  const alreadyHasOpenTag = messageHasExactText(nextInput[nextMessage], SUFFIX_OPEN_TAG);
   const replacement: Record<string, unknown>[] = [{ type: "compaction", encrypted_content: v2.encryptedContent }];
-  if (v2.skillLedger) {
+  if (includeSkillLedger && v2.skillLedger) {
     replacement.push({ role: "user", content: [{ type: "input_text", text: v2.skillLedger }] });
   }
   if (v2.hasTaggedSuffix && !alreadyHasOpenTag) {
     replacement.push({ role: "user", content: [{ type: "input_text", text: SUFFIX_OPEN_TAG }] });
   }
-  nextInput.splice(idx, dropCount, ...replacement);
+  nextInput.splice(idx, 1, ...replacement);
   return { ...body, input: nextInput };
 }
 
-function isTrailingPathChar(ch: string | undefined): boolean {
-  return ch !== undefined && /[A-Za-z0-9._-]/.test(ch);
+function isOngoingSkill(skill: SkillLedgerItem): boolean {
+  return skill.status === "ACTIVE" || skill.status === "ON_DEMAND";
 }
 
-function hasValidLeadingPathBoundary(haystack: string, idx: number): boolean {
-  if (idx === 0) return true;
-  if (idx >= 7 && haystack.slice(idx - 7, idx) === "file://") return true;
-  return !/[A-Za-z0-9._~/-]/.test(haystack[idx - 1]!);
-}
-
-function stringMatchesNeedle(haystack: string, needle: SkillNeedle): boolean {
-  let pos = 0;
-  while (true) {
-    const idx = haystack.indexOf(needle.text, pos);
-    if (idx < 0) return false;
-    const leadingOk = !needle.requireLeadingPathBoundary || hasValidLeadingPathBoundary(haystack, idx);
-    const trailingOk = !needle.requireTrailingPathBoundary || !isTrailingPathChar(haystack[idx + needle.text.length]);
-    if (leadingOk && trailingOk) {
-      return true;
-    }
-    pos = idx + 1;
+function skillPaths(path: string, cwd: string): string[] {
+  if (!path || path.startsWith("<") || path.startsWith("builtin:")) return [];
+  let absolute: string;
+  try {
+    if (path.startsWith("file://")) absolute = fileURLToPath(path);
+    else if (path.startsWith("~/")) absolute = resolve(homedir(), path.slice(2));
+    else absolute = resolve(cwd, path);
+  } catch {
+    return [];
   }
-}
-
-function buildSkillNeedles(commands: readonly SlashCommandInfo[]): Array<{ name: string; needles: SkillNeedle[] }> {
-  const home = homedir();
-  const addPath = (map: Map<string, SkillNeedle>, p: string | undefined, isDir: boolean) => {
-    if (!p || p.startsWith("<") || p.startsWith("builtin:")) return;
-    const full = isDir && !p.endsWith("/") ? p + "/" : p;
-    const requireTrailingPathBoundary = !isDir;
-    map.set(full, { text: full, requireLeadingPathBoundary: true, requireTrailingPathBoundary });
-    if (home && full.startsWith(home + "/")) {
-      const tilde = "~" + full.slice(home.length);
-      map.set(tilde, { text: tilde, requireLeadingPathBoundary: true, requireTrailingPathBoundary });
-    }
-  };
-
-  const out: Array<{ name: string; needles: SkillNeedle[] }> = [];
-  for (const cmd of commands) {
-    if (cmd.source !== "skill") continue;
-    const name = cmd.name.startsWith("skill:") ? cmd.name.slice(6) : cmd.name;
-    if (!name) continue;
-    const needles = new Map<string, SkillNeedle>([
-      [`<skill name="${name}"`, { text: `<skill name="${name}"`, requireLeadingPathBoundary: false, requireTrailingPathBoundary: false }],
-      [`.skill("${name}"`, { text: `.skill("${name}"`, requireLeadingPathBoundary: false, requireTrailingPathBoundary: false }],
-      [`.skill('${name}'`, { text: `.skill('${name}'`, requireLeadingPathBoundary: false, requireTrailingPathBoundary: false }],
-    ]);
-    const filePath = cmd.sourceInfo?.path;
-    addPath(needles, filePath, false);
-    const hasDedicatedSkillDir = Boolean(filePath && basename(filePath).toLowerCase() === "skill.md");
-    if (hasDedicatedSkillDir && filePath) {
-      addPath(needles, cmd.sourceInfo?.baseDir ?? dirname(filePath), true);
-    }
-    if (filePath) {
-      try {
-        const real = realpathSync(filePath);
-        addPath(needles, real, false);
-        if (basename(real).toLowerCase() === "skill.md") {
-          addPath(needles, dirname(real), true);
-        }
-      } catch {}
-    }
-    out.push({ name, needles: [...needles.values()] });
+  try {
+    const real = realpathSync(absolute);
+    if (real !== absolute) return [absolute, real];
+  } catch {
+    // A successful historical read can outlive the file or mount.
   }
-  return out;
-}
-
-function collectMessageStrings(val: unknown, out: string[]): void {
-  if (typeof val === "string") {
-    if (val.length > 0) out.push(val);
-    return;
-  }
-  if (Array.isArray(val)) {
-    for (const item of val) collectMessageStrings(item, out);
-    return;
-  }
-  if (val && typeof val === "object") {
-    for (const [k, v] of Object.entries(val)) {
-      if (k === "thinkingSignature" || k === "textSignature" || k === "data" || k === "usage") continue;
-      collectMessageStrings(v, out);
-    }
-  }
+  return [absolute];
 }
 
 export function collectCandidateSkills(
   windowEntries: readonly ProjectedSessionEntry[],
   previousSkills: readonly SkillLedgerItem[],
   commands: readonly SlashCommandInfo[],
+  cwd = process.cwd(),
 ): string[] {
-  const live = buildSkillNeedles(commands);
-  if (live.length === 0) return [];
-  const liveNames = new Set(live.map((s) => s.name));
-  const ordered: string[] = [];
-  const seen = new Set<string>();
+  const live = new Set<string>();
+  const byFile = new Map<string, string>();
+  const byResourceDir = new Map<string, string>();
+  for (const cmd of commands) {
+    if (cmd.source !== "skill") continue;
+    const name = cmd.name.replace(/^skill:/, "");
+    if (!name) continue;
+    live.add(name);
+    for (const path of skillPaths(cmd.sourceInfo?.path ?? "", cwd)) {
+      byFile.set(path, name);
+      // sourceInfo.baseDir may cover the entire package, not this skill.
+      if (basename(path).toLowerCase() === "skill.md") byResourceDir.set(dirname(path), name);
+    }
+  }
+  if (!live.size) return [];
+  const candidates = new Set<string>();
+  for (const skill of previousSkills) {
+    if (live.has(skill.name) && isOngoingSkill(skill)) candidates.add(skill.name);
+  }
 
-  for (const prev of previousSkills) {
-    if (liveNames.has(prev.name) && !seen.has(prev.name)) {
-      seen.add(prev.name);
-      ordered.push(prev.name);
+  function recordRead(path: unknown) {
+    if (typeof path !== "string") return;
+    const paths = skillPaths(path, cwd);
+    for (const file of paths) {
+      const name = byFile.get(file);
+      if (name) {
+        candidates.add(name);
+        return;
+      }
+    }
+    // Only conventional bundled resources, not arbitrary siblings or backup files.
+    for (const file of paths) {
+      for (let dir = dirname(file); dirname(dir) !== dir; dir = dirname(dir)) {
+        if (!["references", "scripts", "assets"].includes(basename(dir))) continue;
+        const name = byResourceDir.get(dirname(dir));
+        if (name) {
+          candidates.add(name);
+          return;
+        }
+      }
     }
   }
 
-  const strings: string[] = [];
+  const pendingReads = new Map<string, unknown>();
   for (const entry of windowEntries) {
-    if (entry.sourceEntry.type === "compaction") continue;
     for (const msg of entry.messages) {
-      if (msg.role === "system") continue;
-      collectMessageStrings((msg as { content?: unknown }).content, strings);
-      collectMessageStrings((msg as { nestedCalls?: unknown }).nestedCalls, strings);
+      if (msg.role === "user") {
+        const text = typeof msg.content === "string" ? msg.content : contentText(msg.content);
+        const block = parseSkillBlock(text);
+        if (block && skillPaths(block.location, cwd).some((file) => byFile.get(file) === block.name)) {
+          candidates.add(block.name);
+        }
+        const invoked = /^\/skill:([^\s]+)(?:\s|$)/.exec(text)?.[1];
+        if (invoked && live.has(invoked)) candidates.add(invoked);
+      } else if (msg.role === "assistant") {
+        pendingReads.clear();
+        for (const part of msg.content) {
+          if (part.type === "toolCall" && part.name === "read") pendingReads.set(part.id, part.arguments.path);
+        }
+      } else if (msg.role === "toolResult") {
+        const path = pendingReads.get(msg.toolCallId);
+        pendingReads.delete(msg.toolCallId);
+        if (msg.isError !== false) continue;
+        if (msg.toolName === "read") recordRead(path);
+        if (msg.toolName === "codemode") {
+          for (const call of msg.nestedCalls?.calls ?? []) {
+            if (call.name === "read" && call.status === "ok") recordRead(call.arguments?.path);
+          }
+        }
+      }
     }
   }
-  if (strings.length === 0) return ordered;
-
-  for (const skill of live) {
-    if (!seen.has(skill.name) && strings.some((s) => skill.needles.some((n) => stringMatchesNeedle(s, n)))) {
-      seen.add(skill.name);
-      ordered.push(skill.name);
-    }
-  }
-  return ordered;
+  return [...candidates];
 }
 
 export function parseSkillTriage(
@@ -540,11 +534,9 @@ export function buildCompactionPlan(
   keepRecentTokens: number,
   tokensBeforeOverride?: number,
   targetModel?: ModelIdentity | string,
+  entries = buildSessionProjection(branchEntries).entries,
 ): CompactionPlan | undefined {
   if (branchEntries.length === 0) return undefined;
-
-  const projection = buildSessionProjection(branchEntries);
-  const entries = projection.entries;
   let prevIdx = -1;
   for (let i = entries.length - 1; i >= 0; i--) {
     if (entries[i].sourceEntry.type === "compaction" && entries[i].messages.length > 0) {
@@ -574,12 +566,14 @@ export function buildCompactionPlan(
       return undefined;
     }
     firstKeptEntryId = entries[keptIdx]?.sourceEntry.id ?? null;
-    if (!firstKeptEntryId) return undefined;
+    // Boundary preview IDs for proposed entries won't survive the actual commit.
+    if (!firstKeptEntryId || !branchEntries.some((e) => e.id === firstKeptEntryId)) return undefined;
   }
 
   const hasKeptSuffix = firstKeptEntryId !== null && entries.slice(keptIdx, entries.length).some(isVisible);
-  const tokensBefore =
-    tokensBeforeOverride ?? projection.messages.reduce((sum, m) => sum + estimateTokens(m), 0);
+  const estimate = (slice: ProjectedSessionEntry[]) =>
+    slice.reduce((sum, e) => e.messages.reduce((n, m) => n + estimateTokens(m), sum), 0);
+  const tokensBefore = tokensBeforeOverride ?? estimate(entries);
   const prevSource = prevIdx >= 0 ? entries[prevIdx].sourceEntry : undefined;
   const previousV2 = prevSource ? findLatestRemoteV2([prevSource], targetModel) : undefined;
   const prevPreIds = new Set<string>();
@@ -592,10 +586,12 @@ export function buildCompactionPlan(
   return {
     firstKeptEntryId,
     hasKeptSuffix,
+    keptTokensEstimate: estimate(entries.slice(keptIdx)),
     tokensBefore,
     fullMessages: projectSliceWithPreviousSuffixTags(entries.slice(sliceStart, entries.length), includePrevTags, prevPreIds),
     evictedPrefixMessages: projectSliceWithPreviousSuffixTags(entries.slice(sliceStart, keptIdx), includePrevTags, prevPreIds),
-    windowEntries: entries.slice(boundaryStart, entries.length),
+    // A retained read from the last window is not a fresh invocation.
+    windowEntries: entries.slice(boundaryStart).filter((e) => !prevPreIds.has(e.sourceEntry.id)),
     previousV2,
     previousSkills: extractStoredSkills(prevSource),
   };
@@ -621,10 +617,11 @@ async function triageSkills(
   plan: CompactionPlan,
   signal: AbortSignal | undefined,
 ): Promise<SkillLedgerItem[]> {
-  const candidates = collectCandidateSkills(plan.windowEntries, plan.previousSkills, pi.getCommands());
+  const candidates = collectCandidateSkills(plan.windowEntries, plan.previousSkills, pi.getCommands(), ctx.cwd);
   if (candidates.length === 0) return [];
 
-  const prevByName = new Map(plan.previousSkills.map((s) => [s.name, s]));
+  const ongoing = plan.previousSkills.filter(isOngoingSkill);
+  const prevByName = new Map(ongoing.map((s) => [s.name, s]));
   const lines = candidates.map((name) => {
     const prev = prevByName.get(name);
     return prev ? `- ${name} (previous: ${prev.status} -- ${prev.note})` : `- ${name}`;
@@ -639,12 +636,13 @@ async function triageSkills(
     reasoning: "low",
     sessionId: ctx.sessionManager.getSessionId(),
     signal,
-    onPayload: (raw) => injectRemoteV2Blob(raw, plan.previousV2),
+    // The prompt already contains the relevant prior notes; don't replay retired ones.
+    onPayload: (raw) => injectRemoteV2Blob(raw, plan.previousV2, false),
   });
   if (res?.usage) {
     pi.appendUsage({ kind: "skill_triage", provider: model.provider, model: model.id, usage: res.usage });
   }
-  return parseSkillTriage(res?.stopReason === "stop" ? contentText(res.content) : "", candidates, plan.previousSkills);
+  return parseSkillTriage(res?.stopReason === "stop" ? contentText(res.content) : "", candidates, ongoing);
 }
 
 async function tryOpenAiRemoteV2(
@@ -654,6 +652,7 @@ async function tryOpenAiRemoteV2(
   skills: SkillLedgerItem[],
   signal: AbortSignal | undefined,
   trigger: string,
+  includeSkillLedger: boolean,
 ): Promise<CompactionOutcome | undefined> {
   if (!isOpenAiResponsesApi(model.api)) return undefined;
   let captured: { id?: string; encrypted_content: string } | undefined;
@@ -663,7 +662,7 @@ async function tryOpenAiRemoteV2(
     signal,
     transport: "sse",
     onPayload: (raw) => {
-      const base = (injectRemoteV2Blob(raw, plan.previousV2) ?? raw) as Record<string, unknown>;
+      const base = (injectRemoteV2Blob(raw, plan.previousV2, includeSkillLedger) ?? raw) as Record<string, unknown>;
       if (!Array.isArray(base.input)) return undefined;
       const nextInput = [...base.input];
       while (nextInput.length > 0 && (nextInput[nextInput.length - 1] as { type?: string })?.type === "configuration_update") {
@@ -712,6 +711,12 @@ async function tryOpenAiRemoteV2(
   };
 }
 
+type Budgets = ReturnType<typeof resolveCompactionBudgets>;
+
+function effectiveThreshold(model: Model<Api>, budgets: Budgets): number {
+  return Math.min(budgets.thresholdTokens, Math.max(0, model.contextWindow - budgets.reserveTokens));
+}
+
 async function runCompaction(
   pi: ExtensionAPI,
   ctx: ExtensionContext,
@@ -719,17 +724,33 @@ async function runCompaction(
   customInstructions: string | undefined,
   signal: AbortSignal | undefined,
   trigger: string,
+  hook: CompactionMetrics["hook"],
+  budgets: Budgets,
 ): Promise<CompactionOutcome | undefined> {
   const model = ctx.model;
-  if (!model) return undefined;
+  if (!model || signal?.aborted) return undefined;
+  const started = performance.now();
+  const metrics = (): CompactionMetrics => ({
+    hook,
+    thresholdTokens: budgets.thresholdTokens,
+    effectiveThresholdTokens: effectiveThreshold(model, budgets),
+    reserveTokens: budgets.reserveTokens,
+    keepRecentTokens: budgets.keepRecentTokens,
+    keptTokensEstimate: plan.keptTokensEstimate,
+    elapsedMs: Math.round(performance.now() - started),
+  });
 
-  const skills = await triageSkills(pi, ctx, model, plan, signal);
+  const skills = budgets.skillLedger ? await triageSkills(pi, ctx, model, plan, signal) : [];
   if (signal?.aborted) return undefined;
 
   const trimmedCustom = customInstructions?.trim();
   if (!trimmedCustom) {
-    const v2Result = await tryOpenAiRemoteV2(ctx, model, plan, skills, signal, trigger);
-    if (v2Result || signal?.aborted) return v2Result;
+    const v2Result = await tryOpenAiRemoteV2(ctx, model, plan, skills, signal, trigger, budgets.skillLedger);
+    if (signal?.aborted) return undefined;
+    if (v2Result) {
+      v2Result.details.metrics = metrics();
+      return v2Result;
+    }
   }
 
   const promptText = trimmedCustom
@@ -744,10 +765,10 @@ async function runCompaction(
       reasoning: "low",
       sessionId: ctx.sessionManager.getSessionId(),
       signal,
-      onPayload: (raw) => injectRemoteV2Blob(raw, plan.previousV2),
+      onPayload: (raw) => injectRemoteV2Blob(raw, plan.previousV2, budgets.skillLedger),
     },
   );
-  if (!res || res.stopReason !== "stop") return undefined;
+  if (signal?.aborted || !res || res.stopReason !== "stop") return undefined;
   const summaryText = stripThinkBlocks(contentText(res.content)).trim();
   if (!summaryText) return undefined;
   const skillLedger = formatSkillLedger(skills);
@@ -758,6 +779,7 @@ async function runCompaction(
     usage: res.usage,
     details: {
       kind: "warm-prefix-summary",
+      metrics: metrics(),
       provider: model.provider,
       api: model.api,
       model: model.id,
@@ -781,6 +803,7 @@ export function createSelfCompactExtension(options: SelfCompactOptions = {}) {
 
     pi.on("session_before_compact", async (event, ctx) => {
       const budgets = resolveCompactionBudgets(options, pi.getSettings(), ctx.model);
+      budgets.reserveTokens = event.preparation.settings?.reserveTokens ?? budgets.reserveTokens;
       let plan = buildCompactionPlan(
         event.branchEntries,
         budgets.keepRecentTokens,
@@ -788,10 +811,13 @@ export function createSelfCompactExtension(options: SelfCompactOptions = {}) {
         ctx.model,
       );
       if (!plan && event.reason === "overflow" && budgets.keepRecentTokens > 0) {
+        budgets.keepRecentTokens = 0;
         plan = buildCompactionPlan(event.branchEntries, 0, event.preparation.tokensBefore, ctx.model);
       }
       if (!plan) return { cancel: true };
-      const out = await runCompaction(pi, ctx, plan, event.customInstructions, event.signal, event.reason);
+      const out = await runCompaction(
+        pi, ctx, plan, event.customInstructions, event.signal, event.reason, "session_before_compact", budgets,
+      );
       if (!out) return event.signal.aborted ? { cancel: true } : undefined;
       return {
         compaction: {
@@ -805,6 +831,8 @@ export function createSelfCompactExtension(options: SelfCompactOptions = {}) {
     });
 
     pi.on("turn_end", async (event, ctx) => {
+      const prior = event.entries ?? [];
+      if (prior.some((entry) => entry.type === "compaction")) return undefined;
       const model = ctx.model;
       const rawSettings = pi.getSettings();
       const compactionSettings = rawSettings.compaction;
@@ -816,23 +844,21 @@ export function createSelfCompactExtension(options: SelfCompactOptions = {}) {
         typeof reported === "number" && reported > 0
           ? reported
           : event.context.contextMessages.reduce((sum, msg) => sum + estimateTokens(msg), 0);
-      const reserve = compactionSettings?.reserveTokens ?? DEFAULT_COMPACTION_SETTINGS.reserveTokens;
-      const windowCeiling = model.contextWindow > reserve ? model.contextWindow - reserve : budgets.thresholdTokens;
-      const ceiling = budgets.thresholdTokens < windowCeiling ? budgets.thresholdTokens : windowCeiling;
-      if (liveTokens < ceiling) return undefined;
+      if (liveTokens < effectiveThreshold(model, budgets)) return undefined;
 
-      const plan = buildCompactionPlan(
-        ctx.sessionManager.getBranch(),
-        budgets.keepRecentTokens,
-        liveTokens,
-        model,
-      );
+      const branch = ctx.sessionManager.getBranch();
+      // A repeated boundary may already have been compacted on this branch.
+      if (event.messageEntryId && branch.findLastIndex((e) => e.id === event.messageEntryId) < findLatestCompactionIndex(branch)) {
+        return undefined;
+      }
+      const plan = buildCompactionPlan(branch, budgets.keepRecentTokens, liveTokens, model, event.context.contextEntries);
       if (!plan) return undefined;
-      const result = await runCompaction(pi, ctx, plan, undefined, ctx.signal, "threshold");
+      const result = await runCompaction(pi, ctx, plan, undefined, ctx.signal, "threshold", "turn_end", budgets);
       if (!result) return undefined;
 
       return {
         entries: [
+          ...prior,
           {
             type: "compaction",
             summary: result.summary,

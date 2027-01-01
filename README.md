@@ -1,17 +1,12 @@
 # pi-self-compact
 
-Deterministic threshold session compaction extension for Pi 1.10.0 (`@earendil-works/pi-coding-agent`) designed for long-horizon coding sessions:
+Session compaction for Pi (`@earendil-works/pi-coding-agent`). Targets Pi 1.12.0 with development dependencies pinned to 1.10.0.
 
-1. **Configurable Threshold & Kept-Suffix Budgets**:
-   - Compacts deterministically once live context tokens reach `thresholdTokens` (default `250000`, clamped to `model.contextWindow - reserveTokens` when `model.contextWindow > reserveTokens`) while keeping `keepRecentTokens` (default `8000`, or `0` to disable kept suffix) of recent conversation verbatim.
-   - Zero mid-turn cut-point heuristics and zero proactive background probing so prefix KV caches remain intact across the entire working window.
-2. **Full-Window OpenAI Remote V2 + Tagged Verbatim Suffix**:
-   - **OpenAI Responses (`openai-responses`, `openai-codex-responses`)**: Compresses the full active window `[0..T)` via `compaction_trigger` into an encrypted `type: "compaction"` state block (`99%+` warm KV-cache hit) and dynamically brackets the retained recent `keepRecentTokens` verbatim in `<suffix_in_previous_context> ... </suffix_in_previous_context>` at request projection time without writing tag entries into the session tree.
-   - **Custom `/compact <instructions>` & Universal Warm-Prefix Fallback**: Manual `/compact <instructions>` (with custom focus instructions), non-OpenAI providers, and proxies without `compaction_trigger` run warm-prefix checkpoint summarization (`toolChoice: "none"`) on the evicted prefix `[0..cut)` with zero hard character truncations.
-3. **Closed-Set 4-Label Skill State Ledger**:
-   - Queries Pi's live skill registry (`pi.getCommands()`) as the single source of truth—respecting `/reload` and disabled skill filters without snapshotting `SKILL.md` bodies.
-   - Mechanically scans touched skills (unified with any skills tracked from earlier compactions); if none were touched, adds `0` extra requests.
-   - When one or more skills were touched, runs a single warm-cache `toolChoice: "none"` classification assigning each closed-set skill to `ACTIVE`, `ON_DEMAND` (recording the exact future phase when it should be read and re-evaluating it on every subsequent compaction so it is never dropped), `COMPLETED`, or `IRRELEVANT`.
+**0.4.0 change:** New compactions no longer classify skills or add a skill ledger by default. Existing records still replay, including their stored ledgers. No migration is needed. To restore classification, explicitly enable `skillLedger` below.
+
+- **OpenAI Remote V2** (`openai-responses`, `openai-codex-responses`): sends the full active window with `compaction_trigger` and saves encrypted state. Only the matching provider, API and model receive that state on replay. The verbatim suffix is bracketed with `<suffix_in_previous_context> ... </suffix_in_previous_context>` at request time, not written as extra session entries.
+- **Warm-prefix checkpoint:** `/compact <instructions>` bypasses V2 and passes the focus instructions to the summarizer. Other APIs and unavailable V2 also use this fallback. It summarizes only the evicted prefix with `toolChoice: "none"`. Cache reuse, cost and latency depend on the provider and request; none is guaranteed.
+- **Automatic compaction:** at a completed `turn_end`, the extension appends its proposal after existing proposals and skips a boundary with a compaction already proposed. Pi's own manual, threshold and overflow hooks remain supported. `compaction.enabled: false` disables automatic compaction, not `/compact`.
 
 ## Install
 
@@ -31,17 +26,14 @@ Both `thresholdTokens` and `keepRecentTokens` can be configured via programmatic
 {
   "compaction": {
     "enabled": true,
-    "thresholdTokens": 250000,
-    "keepRecentTokens": 8000
+    "modelOverrides": {
+      "openai/gpt-6.3-astra": { "reserveTokens": 16384 }
+    }
   },
   "pi-self-compact": {
-    "thresholdTokens": 250000,
-    "keepRecentTokens": 8000,
+    "skillLedger": false,
     "modelOverrides": {
-      "openai/gpt-6.2-sol": {
-        "thresholdTokens": 250000,
-        "keepRecentTokens": 8000
-      }
+      "openai/gpt-6.3-astra": { "thresholdTokens": 272000, "keepRecentTokens": 8000 }
     }
   }
 }
@@ -51,6 +43,20 @@ Both `thresholdTokens` and `keepRecentTokens` can be configured via programmatic
 | --- | --- | --- |
 | `PI_COMPACT_THRESHOLD_TOKENS` | `250000` | Strict positive integer token ceiling before deterministic threshold compaction fires |
 | `PI_COMPACT_KEEP_RECENT_TOKENS` | `8000` | Strict non-negative integer verbatim recent suffix token budget (`0` disables kept suffix) |
+
+The example is optional. The extension fires at or above the smaller of `thresholdTokens` and the model window minus Pi's reserve. Pi resolves `compaction.modelOverrides["provider/modelId"].reserveTokens` before `compaction.reserveTokens`, then `16384`. Keys are exact and case-sensitive; reserve values must be non-negative safe integers. With a 272000-token window, the example's effective threshold is **255616**. A native `compaction.keepRecentTokens` of 20000 still overrides the extension default unless a higher priority value is set.
+
+`keepRecentTokens` is a cut-point estimate, not a hard cap on retained tokens or the next request. Pi keeps tool calls and results together. The next request can also include the system prompt, tools, V2 state and new input. A zero budget disables the suffix; overflow recovery may retry with zero if no valid cut exists.
+
+### Optional skill ledger
+
+Set `"pi-self-compact": { "skillLedger": true }`, or use a per-model boolean in the same section. Programmatic `createSelfCompactExtension({ skillLedger: true })` takes precedence. Only boolean `true` opts in. With candidates, this adds one full-window classification request (`skill_triage`); without candidates, none.
+
+Candidates come from Pi's current skill registry, explicit `/skill:name` commands or matching expanded skill blocks, successful paired `read` calls, and successful nested Code Mode reads. Reads match the skill file or its bundled `references/`, `scripts/` or `assets/` under the directory containing `SKILL.md`, not a shared package root. Mentions in arbitrary messages, code and tool output are not evidence. Only `ACTIVE` and `ON_DEMAND` carry forward automatically; `COMPLETED` and `IRRELEVANT` require fresh evidence. Unloaded skills drop out on the next classification.
+
+### Inspecting a compaction
+
+For successful new records, `details.metrics` contains the hook, requested and effective extension thresholds, reserve, applied suffix budget, estimated kept tokens, and elapsed milliseconds for model work (including any triage and fallback). The extension threshold is diagnostic on Pi-initiated compactions; `details.trigger` identifies the actual reason. These metrics contain no text or encrypted payload. Existing V2 state, summary, usage, and opt-in ledger fields remain separate. A `turn_end` draft is not a native `session_compact` event.
 
 ## License
 
